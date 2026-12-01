@@ -183,6 +183,18 @@ def collect_hosts_from_config(config_file: str) -> list:
         logger.error("Failed to connect to Zabbix at %s: %s", zabbix_url, e)
         return []
 
+    # Always log out so the server-side Zabbix session doesn't linger.
+    try:
+        return _collect_hosts(zapi, config_file, host_groups)
+    finally:
+        try:
+            zapi.user.logout()
+        except Exception as e:
+            logger.warning("Zabbix logout failed for %s: %s", zabbix_url, e)
+        zapi.session.close()
+
+
+def _collect_hosts(zapi, config_file: str, host_groups: list) -> list:
     if host_groups:
         hg_res = zapi.do_request("hostgroup.get", {"output": "extend", "filter": {"name": host_groups}})
     else:

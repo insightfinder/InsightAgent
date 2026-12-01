@@ -68,6 +68,12 @@ class ZabbixIndex:
         self.by_name: dict[str, dict | None] = {}
         self.by_ip: dict[str, dict | None] = {}
 
+    def close(self) -> None:
+        """Log out of the Zabbix API and close its HTTP connections. Every
+        login creates a server-side Zabbix session that otherwise lingers
+        until it expires and piles up in the sessions table."""
+        _logout(self._zapi)
+
     def _index(self, table: dict[str, dict | None], key: str, host: dict) -> None:
         if key not in table:
             table[key] = host
@@ -218,8 +224,26 @@ def build_index(
         zapi.login(user=user, password=password)
         logger.info("Connected to Zabbix %s (API %s)", url, zapi.api_version())
     except ZABBIX_ERRORS as e:
+        session.close()
         raise RuntimeError(f"Zabbix login failed: {e}") from e
 
+    try:
+        return _build_index(zapi)
+    except BaseException:
+        # Don't leave the server-side session behind if indexing fails.
+        _logout(zapi)
+        raise
+
+
+def _logout(zapi: ZabbixAPI) -> None:
+    try:
+        zapi.user.logout()
+    except ZABBIX_ERRORS as e:
+        logger.warning("Zabbix logout failed: %s", e)
+    zapi.session.close()
+
+
+def _build_index(zapi: ZabbixAPI) -> ZabbixIndex:
     logger.info(
         "Fetching Zabbix host list (this is a single bulk call across all hosts and can take a while)..."
     )

@@ -280,17 +280,21 @@ def main() -> int:
     reconciled: list[ReconciledDevice] = []
     zabbix_errors = 0
     completed = 0
-    with ThreadPoolExecutor(max_workers=RECONCILE_CONCURRENCY) as executor:
-        for r in executor.map(lambda d: reconcile_device(d, jira_index, zabbix_index), all_devices):
-            completed += 1
-            if completed % 250 == 0 or completed == total:
-                logger.info("Reconciled %d/%d device(s)", completed, total)
-            if r.zabbix_error:
-                zabbix_errors += 1
-                logger.warning(
-                    "Zabbix lookup error for %r — reported as unresolved, not missing", r.controller_device.name
-                )
-            reconciled.append(r)
+    try:
+        with ThreadPoolExecutor(max_workers=RECONCILE_CONCURRENCY) as executor:
+            for r in executor.map(lambda d: reconcile_device(d, jira_index, zabbix_index), all_devices):
+                completed += 1
+                if completed % 250 == 0 or completed == total:
+                    logger.info("Reconciled %d/%d device(s)", completed, total)
+                if r.zabbix_error:
+                    zabbix_errors += 1
+                    logger.warning(
+                        "Zabbix lookup error for %r — reported as unresolved, not missing", r.controller_device.name
+                    )
+                reconciled.append(r)
+    finally:
+        # Zabbix is only needed for reconciliation — log out so the session doesn't linger.
+        zabbix_index.close()
 
     if jira_index.ambiguous_hits:
         logger.warning(

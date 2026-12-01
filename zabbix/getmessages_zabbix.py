@@ -396,6 +396,7 @@ def start_data_processing(logger, config_name, cli_config_vars, agent_config_var
     # Bound how many conf.d-file processes may be actively hitting Zabbix at once
     if zabbix_semaphore is not None:
         zabbix_semaphore.acquire()
+    zapi = None
     try:
         # Create ZabbixAPI class instance
         zabbix_config = agent_config_vars['zabbix_kwargs']
@@ -561,8 +562,26 @@ def start_data_processing(logger, config_name, cli_config_vars, agent_config_var
                 logger.info('Data processing worker {}/{} finished'.format(future.result(), total))
         logger.info('Data processing done')
     finally:
+        # Always log out: every login creates a server-side Zabbix session that
+        # otherwise lingers until it expires and piles up in the sessions table.
+        if zapi is not None:
+            zabbix_logout(logger, zapi)
         if zabbix_semaphore is not None:
             zabbix_semaphore.release()
+
+
+def zabbix_logout(logger, zapi):
+    """Log out of the Zabbix API session (if logged in) and close the underlying HTTP connections."""
+    if getattr(zapi, 'auth', None):
+        try:
+            zapi.user.logout()
+            logger.info("Logged out of Zabbix API session")
+        except Exception as e:
+            logger.warning("Zabbix logout failed: %s", e)
+    try:
+        zapi.session.close()
+    except Exception:
+        pass
 
 
 def parse_messages_zabbix(logger, data_type, result, all_field_map, items_map, replay_type, agent_config_vars, track,
