@@ -302,7 +302,32 @@ def start_data_processing(logger, config_name, cli_config_vars, agent_config_var
     zapi = ZabbixAPI(server=zabbix_url, timeout=request_timeout)
     zapi.session.verify = False
     zapi.login(user=zabbix_user, password=zabbix_password)
-    logger.info("Connected to Zabbix API Version %s" % zapi.api_version())
+    # Always log out: every login creates a server-side Zabbix session that
+    # otherwise lingers until it expires and piles up in the sessions table.
+    try:
+        logger.info("Connected to Zabbix API Version %s" % zapi.api_version())
+        _process_with_zapi(logger, zapi, data_type, max_workers, cli_config_vars, agent_config_vars,
+                           if_config_vars, sampling_now)
+    finally:
+        zabbix_logout(logger, zapi)
+
+
+def zabbix_logout(logger, zapi):
+    """Log out of the Zabbix API session (if logged in) and close the underlying HTTP connections."""
+    if getattr(zapi, 'auth', None):
+        try:
+            zapi.user.logout()
+            logger.info("Logged out of Zabbix API session")
+        except Exception as e:
+            logger.warning("Zabbix logout failed: %s", e)
+    try:
+        zapi.session.close()
+    except Exception:
+        pass
+
+
+def _process_with_zapi(logger, zapi, data_type, max_workers, cli_config_vars, agent_config_vars,
+                       if_config_vars, sampling_now):
 
     template_ids = agent_config_vars['template_ids'] or []
     host_blocklist_map = agent_config_vars['host_blocklist_map'] or {}

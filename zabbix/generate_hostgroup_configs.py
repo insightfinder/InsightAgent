@@ -278,10 +278,17 @@ def main():
     
     # Connect to Zabbix
     zapi = connect_to_zabbix()
-    
-    # Get host groups from Zabbix
-    host_groups = get_host_groups(zapi)
-    
+
+    # Get host groups from Zabbix, then log out so the server-side session doesn't linger
+    try:
+        host_groups = get_host_groups(zapi)
+    finally:
+        try:
+            zapi.user.logout()
+        except Exception as e:
+            logger.warning(f"Zabbix logout failed: {e}")
+        zapi.session.close()
+
     # Get existing .ini files
     existing_files = get_existing_ini_files()
     

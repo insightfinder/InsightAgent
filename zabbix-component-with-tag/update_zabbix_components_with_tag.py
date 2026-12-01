@@ -415,8 +415,15 @@ def main():
     if not zapi:
         sys.exit(1)
     
-    # Fetch metadata
-    metadata = fetch_metadata(logger, zapi)
+    # Fetch metadata, then log out so the server-side Zabbix session doesn't linger
+    try:
+        metadata = fetch_metadata(logger, zapi)
+    finally:
+        try:
+            zapi.user.logout()
+        except Exception as e:
+            logger.warning(f"Zabbix logout failed: {e}")
+        zapi.session.close()
     if not metadata:
         sys.exit(1)
     

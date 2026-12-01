@@ -28,15 +28,23 @@ def fetch_devices_with_tags():
     zapi = ZabbixAPI(server=config.zabbix_url, timeout=60)
     zapi.session.verify = False
     zapi.login(user=config.zabbix_user, password=config.zabbix_password)
-    
-    logger.info(f"Connected to Zabbix API Version {zapi.api_version()}")
-    
-    # Fetch all hosts with their tags
-    logger.info("Fetching all hosts with tags...")
-    hosts = zapi.host.get(
-        output=['hostid', 'host', 'name'],
-        selectTags='extend'
-    )
+
+    # Always log out so the server-side Zabbix session doesn't linger
+    try:
+        logger.info(f"Connected to Zabbix API Version {zapi.api_version()}")
+
+        # Fetch all hosts with their tags
+        logger.info("Fetching all hosts with tags...")
+        hosts = zapi.host.get(
+            output=['hostid', 'host', 'name'],
+            selectTags='extend'
+        )
+    finally:
+        try:
+            zapi.user.logout()
+        except Exception as e:
+            logger.warning(f"Zabbix logout failed: {e}")
+        zapi.session.close()
     
     logger.info(f"Found {len(hosts)} hosts in Zabbix")
     
