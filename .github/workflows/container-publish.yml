@@ -11,6 +11,12 @@ on:
       - master
     paths-ignore:
       - '.github/**'
+  workflow_dispatch:
+    inputs:
+      dirs:
+        description: 'Comma-separated directories to rebuild, for example prometheus-k8s,elasticsearch_collector-k8s'
+        required: true
+        type: string
 
 jobs:
   changed-files:
@@ -26,6 +32,7 @@ jobs:
 
       - name: Get changed files
         id: changed-files
+        if: github.event_name != 'workflow_dispatch'
         uses: tj-actions/changed-files@v40
         with:
           json: true
@@ -34,10 +41,19 @@ jobs:
           files_ignore: '.github/**'
 
       - name: List all changed files
+        if: github.event_name != 'workflow_dispatch'
         run: echo '${{ steps.changed-files.outputs.all_changed_files }}'
 
       - id: set-matrix
-        run: echo "matrix={\"dirs\":${{ steps.changed-files.outputs.all_changed_files }}}" >> "$GITHUB_OUTPUT"
+        env:
+          DISPATCH_DIRS: ${{ inputs.dirs }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            DIRS=$(jq -cn --arg s "$DISPATCH_DIRS" '$s | split(",") | map(gsub("^\\s+|\\s+$"; "") | rtrimstr("/")) | map(select(length > 0))')
+          else
+            DIRS="${{ steps.changed-files.outputs.all_changed_files }}"
+          fi
+          echo "matrix={\"dirs\":$DIRS}" >> "$GITHUB_OUTPUT"
 
   container-publish:
     needs: changed-files
