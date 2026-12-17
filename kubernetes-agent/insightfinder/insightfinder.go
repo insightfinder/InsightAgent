@@ -212,20 +212,18 @@ func SendDependencyMap(data *[]map[string]string, IFconfig map[string]interface{
 }
 
 func SendRequest(operation string, endpoint string, form io.Reader, headers map[string]string, auth AuthRequest) ([]byte, http.Header) {
-	newRequest, err := http.NewRequest(
-		operation,
-		endpoint,
-		form,
-	)
-	if auth.Password != "" {
-		newRequest.SetBasicAuth(auth.UserName, auth.Password)
+	// Buffer the body so every retry sends the full payload. Reusing one
+	// request would send an already-drained body on retry.
+	var payload []byte
+	if form != nil {
+		var err error
+		payload, err = io.ReadAll(form)
+		if err != nil {
+			slog.Error("[ERROR] Failed to read request body: " + err.Error())
+			return nil, nil
+		}
 	}
-	if err != nil {
-		panic(err)
-	}
-	for k := range headers {
-		newRequest.Header.Add(k, headers[k])
-	}
+
 	// Skip certificate verification.
 	tr := &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
@@ -233,18 +231,38 @@ func SendRequest(operation string, endpoint string, form io.Reader, headers map[
 
 	client := &http.Client{Transport: tr}
 	var res *http.Response
+	var err error
 	for i := 0; i < HTTP_RETRY_TIMES; i++ {
+		var newRequest *http.Request
+		newRequest, err = http.NewRequest(
+			operation,
+			endpoint,
+			bytes.NewReader(payload),
+		)
+		if err != nil {
+			slog.Error("[ERROR] Failed to create HTTP request: " + err.Error())
+			return nil, nil
+		}
+		if auth.Password != "" {
+			newRequest.SetBasicAuth(auth.UserName, auth.Password)
+		}
+		for k := range headers {
+			newRequest.Header.Add(k, headers[k])
+		}
+
 		res, err = client.Do(newRequest)
 		if err == nil {
 			break // Request successful, exit the loop
 		}
-		fmt.Printf("Error occurred: %v\n", err)
-		time.Sleep(HTTP_RETRY_INTERVAL * time.Second)
-		fmt.Printf("Sleep for " + fmt.Sprint(HTTP_RETRY_INTERVAL) + " seconds and retry .....")
+		slog.Error(fmt.Sprintf("[ERROR] HTTP request to %s failed (attempt %d/%d): %v", endpoint, i+1, HTTP_RETRY_TIMES, err))
+		if i < HTTP_RETRY_TIMES-1 {
+			slog.Info(fmt.Sprintf("Sleep for %d seconds and retry .....", HTTP_RETRY_INTERVAL))
+			time.Sleep(HTTP_RETRY_INTERVAL * time.Second)
+		}
 	}
 	if err != nil {
-		slog.Info("[ERROR] HTTP connection failure after 10 times of retry.")
-		panic(err)
+		slog.Error(fmt.Sprintf("[ERROR] HTTP connection failure after %d times of retry, dropping request to %s.", HTTP_RETRY_TIMES, endpoint))
+		return nil, nil
 	}
 
 	defer res.Body.Close()
