@@ -26,6 +26,9 @@ import pytz
 import regex
 import requests
 
+from if_checkpoint import CheckpointStore, CheckpointUnavailable, align_down, checkpoint_key, is_if_healthy, \
+    plan_windows
+
 # import ifobfuscate
 
 """
@@ -83,7 +86,7 @@ def start_data_processing(logger, c_config, if_config_vars, agent_config_vars, m
 
     thread_pool = ThreadPool(agent_config_vars['thread_pool'])
 
-    def run_prometheus_query(timestamp):
+    def run_prometheus_query(start_time, end_time):
         for query in prometheus_query:
             query_list = []
             # If set batch size, first get all metrics
@@ -111,8 +114,6 @@ def start_data_processing(logger, c_config, if_config_vars, agent_config_vars, m
                 query_str = query.get('query')
 
                 # Range Query
-                end_time = timestamp
-                start_time = end_time - if_config_vars['run_interval']
                 step = if_config_vars['sampling_interval']
 
                 mql = {'start': start_time, 'end': end_time, 'step': step}
@@ -129,7 +130,7 @@ def start_data_processing(logger, c_config, if_config_vars, agent_config_vars, m
             results = thread_pool.map(query_messages_prometheus, params)
             result_list = list(chain(*results))
             parse_messages_prometheus(logger, if_config_vars, agent_config_vars, metric_buffer, track, cache_con,
-                                      cache_cur, result_list, query, timestamp)
+                                      cache_cur, result_list, query, end_time)
 
         # clear metric buffer when piece of time range end
         clear_metric_buffer(logger, c_config, if_config_vars, metric_buffer, track)
@@ -138,14 +139,41 @@ def start_data_processing(logger, c_config, if_config_vars, agent_config_vars, m
         logger.debug('history range config: {}'.format(agent_config_vars['his_time_range']))
         for timestamp in range(agent_config_vars['his_time_range'][0], agent_config_vars['his_time_range'][1],
                                if_config_vars['run_interval']):
-            run_prometheus_query(timestamp)
+            run_prometheus_query(timestamp - if_config_vars['run_interval'], timestamp)
     else:
         logger.debug('Using current time for streaming data')
 
         # Add delay to query
         time_now = time_now - agent_config_vars['query_delay']
+        target_end = align_down(time_now, if_config_vars['sampling_interval'])
 
-        run_prometheus_query(time_now)
+        # resume from the last window sent to IF, if any
+        checkpoint = None if c_config['testing'] else CheckpointStore.from_env(logger)
+        key = checkpoint_key(if_config_vars['project_name'], if_config_vars['system_name'])
+        last_end = None
+        if checkpoint:
+            try:
+                last_end = checkpoint.get(key)
+            except CheckpointUnavailable as e:
+                logger.error('Not using the checkpoint this run: {}'.format(e))
+                checkpoint = None
+
+        windows = plan_windows(logger, last_end, target_end, if_config_vars['run_interval'],
+                               if_config_vars['run_interval'])
+        if checkpoint and last_end is None and windows:
+            # first run: save a starting point so a failed first window is retried
+            checkpoint.set(key, windows[0][0])
+        for start_time, end_time in windows:
+            run_prometheus_query(start_time, end_time)
+            if track['send_failed']:
+                if checkpoint:
+                    logger.warning('Failed to send data from {} to {}, it will be resent on the next run'.format(
+                        start_time, end_time))
+                else:
+                    logger.warning('Failed to send data from {} to {}'.format(start_time, end_time))
+                break
+            if checkpoint:
+                checkpoint.set(key, end_time)
 
     thread_pool.close()
     thread_pool.join()
@@ -785,6 +813,7 @@ def initialize_data_gathering(logger, c_config, if_config_vars, agent_config_var
     reset_track(track)
     track['chunk_count'] = 0
     track['entry_count'] = 0
+    track['send_failed'] = False
 
     # get cache
     (cache_con, cache_cur) = initialize_cache_connection()
@@ -851,7 +880,8 @@ def reset_track(track):
 def send_data_wrapper(logger, c_config, if_config_vars, track):
     """ wrapper to send data """
     logger.debug('--- Chunk creation time: {} seconds ---'.format(round(time.time() - track['start_time'], 2)))
-    send_data_to_if(logger, c_config, if_config_vars, track, track['current_row'])
+    if not send_data_to_if(logger, c_config, if_config_vars, track, track['current_row']):
+        track['send_failed'] = True
     track['chunk_count'] += 1
     reset_track(track)
 
@@ -933,25 +963,27 @@ def send_data_to_if(logger, cli_config_vars, if_config_vars, track, chunk_metric
 
     # do not send if only testing
     if cli_config_vars['testing']:
-        return
+        return True
 
     # send the data
+    response = None
     if data_to_post:
         logger.debug('First:\n' + str(chunk_metric_data[0]))
         logger.debug('Last:\n' + str(chunk_metric_data[-1]))
         logger.info('Total Data (bytes): ' + str(get_json_size_bytes(data_to_post)))
         logger.info('Total Lines: ' + str(len(chunk_metric_data)))
 
-        send_request(logger, post_url, 'POST', 'Could not send request to IF',
-                     str(get_json_size_bytes(data_to_post)) + ' bytes of data are reported.', data=data_to_post,
-                     verify=False, proxies=if_config_vars['if_proxies'])
+        response = send_request(logger, post_url, 'POST', 'Could not send request to IF',
+                                str(get_json_size_bytes(data_to_post)) + ' bytes of data are reported.',
+                                data=data_to_post, verify=False, proxies=if_config_vars['if_proxies'])
     elif json_to_post:
         logger.info('Total Data (bytes): ' + str(get_json_size_bytes(json_to_post)))
-        send_request(logger, post_url, 'POST', 'Could not send request to IF',
-                     str(get_json_size_bytes(json_to_post)) + ' bytes of data are reported.', json=json_to_post,
-                     verify=False, proxies=if_config_vars['if_proxies'])
+        response = send_request(logger, post_url, 'POST', 'Could not send request to IF',
+                                str(get_json_size_bytes(json_to_post)) + ' bytes of data are reported.',
+                                json=json_to_post, verify=False, proxies=if_config_vars['if_proxies'])
 
     logger.info('--- Send data time: %s seconds ---' % round(time.time() - send_data_time, 2))
+    return response != -1
 
 
 def send_request(logger, url, mode='GET', failure_message='Failure!', success_message='Success!',
@@ -1224,6 +1256,12 @@ def worker_process(args):
     if not agent_config_vars:
         return
     print_summary_info(logger, if_config_vars, agent_config_vars)
+
+    if not c_config['testing'] and not agent_config_vars['his_time_range']:
+        # nothing is sent while IF is down; the checkpoint makes the next run catch up
+        if not is_if_healthy(logger, if_config_vars['if_url'], if_config_vars['if_proxies']):
+            logger.warning('Skipping this run because InsightFinder is not healthy')
+            return
 
     if not c_config['testing']:
         # check project name first

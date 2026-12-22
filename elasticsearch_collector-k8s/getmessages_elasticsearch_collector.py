@@ -32,6 +32,9 @@ from urllib3.exceptions import InsecureRequestWarning
 from pprint import pformat
 from pathlib import Path
 
+from if_checkpoint import CheckpointStore, CheckpointUnavailable, align_down, checkpoint_key, is_if_healthy, \
+    plan_windows
+
 import logging
 
 logging.basicConfig(level=logging.INFO)
@@ -87,14 +90,12 @@ def safe_string_to_float(s):
 
 
 def process_get_data(log_queue, cli_config_vars, if_config_vars, agent_config_vars, messages, worker_process,
-                     time_now, collector_id):
+                     windows, collector_id):
     worker_configurer(log_queue, cli_config_vars['log_level'])
     logger = logging.getLogger('worker')
     logger.info('Starting get data from ElasticSearch on collector {} ...'.format(collector_id))
 
     collector_count = cli_config_vars['collector']
-    sampling_interval = if_config_vars['sampling_interval']
-    collector_interval = sampling_interval // collector_count
 
     # get conn
     es_conn = get_es_connection(logger, agent_config_vars)
@@ -133,57 +134,13 @@ def process_get_data(log_queue, cli_config_vars, if_config_vars, agent_config_va
     timestamp_field = agent_config_vars['timestamp_field']
     timestamp_field = timestamp_field.replace('_source.', '')
 
-    # parse sql string by params
-    logger.debug('history range config: {}'.format(agent_config_vars['his_time_range']))
-    if agent_config_vars['his_time_range']:
-        logger.debug('Using time range for replay data')
-        for timestamp in range(agent_config_vars['his_time_range'][0],
-                               agent_config_vars['his_time_range'][1],
-                               if_config_vars['sampling_interval']):
-            start_time = timestamp + (collector_id) * collector_interval
-            end_time = start_time + collector_interval
-
-            # build query
-            query_body = {
-                "size": agent_config_vars['query_chunk_size'],
-                "query": {
-                    "bool": {
-                        "must": [
-                            {
-                                "range": {
-                                    timestamp_field: {
-                                        "format": "epoch_second",
-                                        'gte': start_time,
-                                        'lt': end_time
-                                    }
-                                }
-                            }
-                        ],
-                    },
-                },
-                "pit": {'id': pit, 'keep_alive': '1m'},
-                "sort": [
-                    {timestamp_field: {"order": "asc"}}
-                ]
-            }
-
-            # add user-defined query
-            if isinstance(agent_config_vars['query_json'], dict):
-                merge(agent_config_vars['query_json'], query_body)
-
-            logger.debug('Getting data from ElasticSearch with query:' + str(query_body))
-
-            # build query with chunk
-            query_messages_elasticsearch(logger, cli_config_vars, if_config_vars, agent_config_vars, es_conn,
-                                         query_body, messages, start_time * 1000)
-
-    else:
-        logger.info('Using current time for streaming data on collector {} ...'.format(collector_id))
-
-        query_time_offset_seconds = agent_config_vars['query_time_offset_seconds']
-        start_time = time_now - query_time_offset_seconds
-        start_time = start_time - (collector_id + 1) * collector_interval
-        end_time = start_time + collector_interval
+    # each collector queries its part of every [start, end) window
+    for window_start, window_end in windows:
+        window_length = window_end - window_start
+        start_time = window_start + collector_id * window_length // collector_count
+        end_time = window_start + (collector_id + 1) * window_length // collector_count
+        if start_time >= end_time:
+            continue
 
         # build query
         query_body = {
@@ -213,7 +170,7 @@ def process_get_data(log_queue, cli_config_vars, if_config_vars, agent_config_va
         if isinstance(agent_config_vars['query_json'], dict):
             merge(agent_config_vars['query_json'], query_body)
 
-        logger.info('Getting data from ElasticSearch with query:' + str(query_body))
+        logger.info('Getting data from ElasticSearch on collector {} with query: {}'.format(collector_id, query_body))
 
         # build query with chunk
         query_messages_elasticsearch(logger, cli_config_vars, if_config_vars, agent_config_vars, es_conn, query_body,
@@ -638,8 +595,9 @@ def process_build_buffer(args):
                 for project in project_tracks.keys():
                     if len(project_tracks[project]['current_row']) > 0:
                         logger.debug('Sending last chunk')
-                        send_data_to_if(logger, c_config, if_config_vars, project_tracks[project],
-                                        project_tracks[project]['current_row'], project)
+                        if not send_data_to_if(logger, c_config, if_config_vars, project_tracks[project],
+                                               project_tracks[project]['current_row'], project):
+                            meta_info['send_failed'] = True
                         reset_track(project_tracks[project])
                 break
 
@@ -651,6 +609,7 @@ def process_build_buffer(args):
                     if project not in meta_info['projects']:
                         check_success = check_project_exist(logger, if_config_vars, project, c_config)
                         if not check_success:
+                            meta_info['send_failed'] = True
                             return
                         meta_info['projects'][project] = True
 
@@ -664,8 +623,9 @@ def process_build_buffer(args):
             if project_tracks[project]['line_count'] % BUFFER_CHECK_COUNT == 0 \
                     and project_tracks[project]['data_size'] >= if_config_vars['chunk_size']:
                 logger.debug(f'Sending buffer chunk: {project_tracks[project]["data_size"]}')
-                send_data_to_if(logger, c_config, if_config_vars, project_tracks[project],
-                                project_tracks[project]['current_row'], project)
+                if not send_data_to_if(logger, c_config, if_config_vars, project_tracks[project],
+                                       project_tracks[project]['current_row'], project):
+                    meta_info['send_failed'] = True
                 reset_track(project_tracks[project])
 
             total_sent += 1
@@ -1462,28 +1422,30 @@ def send_data_to_if(logger, c_config, if_config_vars, track, chunk_metric_data, 
 
     # do not send if only testing
     if c_config['testing']:
-        return
+        return True
 
     logger.debug('First:\n' + str(chunk_metric_data[0]))
     logger.debug('Last:\n' + str(chunk_metric_data[-1]))
     logger.info('Total Lines: ' + str(len(chunk_metric_data)))
 
     # send the data
+    response = None
     if data_to_post:
         logger.info('Total Data (bytes): ' + str(get_json_size_bytes(data_to_post)))
         logger.debug(data_to_post)
 
-        send_request(logger, post_url, 'POST', 'Could not send request to IF',
-                     str(get_json_size_bytes(data_to_post)) + ' bytes of data are reported.', data=data_to_post,
-                     verify=False, proxies=if_config_vars['if_proxies'])
+        response = send_request(logger, post_url, 'POST', 'Could not send request to IF',
+                                str(get_json_size_bytes(data_to_post)) + ' bytes of data are reported.',
+                                data=data_to_post, verify=False, proxies=if_config_vars['if_proxies'])
     elif json_to_post:
         logger.info('Total Data (bytes): ' + str(get_json_size_bytes(json_to_post)))
         logger.debug(json_to_post)
-        send_request(logger, post_url, 'POST', 'Could not send request to IF',
-                     str(get_json_size_bytes(json_to_post)) + ' bytes of data are reported.', json=json_to_post,
-                     verify=False, proxies=if_config_vars['if_proxies'])
+        response = send_request(logger, post_url, 'POST', 'Could not send request to IF',
+                                str(get_json_size_bytes(json_to_post)) + ' bytes of data are reported.',
+                                json=json_to_post, verify=False, proxies=if_config_vars['if_proxies'])
 
     logger.info('--- Send data time: %s seconds ---' % round(time.time() - send_data_time, 2))
+    return response != -1
 
 
 def send_request(logger, url, mode='GET', failure_message='Failure!', success_message='Success!',
@@ -1780,6 +1742,68 @@ def worker_configurer(q, level):
     root.setLevel(level)
 
 
+def run_pipeline(logger, log_queue, cli_config_vars, if_config_vars, agent_config_vars, config_file, windows,
+                 meta_info):
+    """ queries the windows from ElasticSearch and sends them to IF; returns False if any send failed """
+    # raw data
+    messages = Queue()
+    # parsed data
+    datas = Queue()
+    # all processes
+    processes = []
+    worker_process = cli_config_vars['process']
+    worker_timeout = cli_config_vars['timeout'] if cli_config_vars['timeout'] > 0 else None
+    collector_process = cli_config_vars['collector']
+
+    # collector processes
+    for collector_id in range(collector_process):
+        d = Process(target=process_get_data,
+                    args=(log_queue, cli_config_vars, if_config_vars, agent_config_vars, messages, worker_process,
+                          windows, collector_id))
+        d.daemon = True
+        d.start()
+        processes.append(d)
+
+    # parser process
+    for x in range(worker_process):
+        d = Process(target=process_parse_messages,
+                    args=(log_queue, cli_config_vars, if_config_vars, agent_config_vars, messages, datas))
+        d.daemon = True
+        d.start()
+        processes.append(d)
+
+    def term(sig_num, addtion):
+        try:
+            for p in processes:
+                logger.info('process %d terminate' % p.pid)
+                p.terminate()
+
+            logger.info("Process is done with config: {}".format(config_file))
+            time.sleep(1)
+            sys.exit(1)
+        except Exception as e:
+            logger.error(str(e))
+
+    signal.signal(signal.SIGTERM, term)
+
+    # build ThreadPool to send data
+    meta_info['send_failed'] = False
+    project_create_lock = Lock()
+    pool_map = ThreadPool(worker_process)
+    pool_map.map_async(process_build_buffer,
+                       [(logger, cli_config_vars, if_config_vars, datas, meta_info, project_create_lock)
+                        for i in range(worker_process)])
+    pool_map.close()
+    pool_map.join()
+
+    # clear all process
+    for p in processes:
+        logger.debug("Wait for worker {} to finish.".format(p.pid))
+        p.join(timeout=worker_timeout)
+
+    return not meta_info['send_failed']
+
+
 def main():
     requests.packages.urllib3.disable_warnings(category=InsecureRequestWarning)
     timer = arrow.utcnow().float_timestamp
@@ -1833,63 +1857,61 @@ def main():
     logger.info("Process start with config: {}".format(config_file))
     print_summary_info(logger, if_config_vars, agent_config_vars)
 
-    # start run
-    # raw data
-    messages = Queue()
-    # parsed data
-    datas = Queue()
-    # all processes
-    processes = []
-    worker_process = cli_config_vars['process']
-    worker_timeout = cli_config_vars['timeout'] if cli_config_vars['timeout'] > 0 else None
-    collector_process = cli_config_vars['collector']
+    # build the [start, end) windows to query; METRIC queries may aggregate, so windows stay one sampling interval
+    sampling_interval = if_config_vars['sampling_interval']
+    checkpoint = None
+    key = checkpoint_key(if_config_vars['project_name'] or os.path.basename(config_file),
+                         if_config_vars['system_name'])
+    if agent_config_vars['his_time_range']:
+        logger.info('Using time range for replay data')
+        windows = [(ts, ts + sampling_interval) for ts in range(agent_config_vars['his_time_range'][0],
+                                                               agent_config_vars['his_time_range'][1],
+                                                               sampling_interval)]
+        # replay everything in one pass
+        passes = [windows]
+    elif not cli_config_vars['testing'] and not is_if_healthy(logger, if_config_vars['if_url'],
+                                                               if_config_vars['if_proxies']):
+        # nothing is sent while IF is down; the checkpoint makes the next run catch up
+        logger.warning('Skipping this run because InsightFinder is not healthy')
+        passes = []
+    else:
+        logger.info('Using current time for streaming data')
+        time_now = int(arrow.utcnow().float_timestamp)
+        target_end = align_down(time_now - agent_config_vars['query_time_offset_seconds'], sampling_interval)
 
-    # collector processes
-    time_now = int(arrow.utcnow().float_timestamp)
-    for collector_id in range(collector_process):
-        d = Process(target=process_get_data,
-                    args=(log_queue, cli_config_vars, if_config_vars, agent_config_vars, messages, worker_process,
-                          time_now, collector_id))
-        d.daemon = True
-        d.start()
-        processes.append(d)
+        # resume from the last window sent to IF, if any
+        checkpoint = None if cli_config_vars['testing'] else CheckpointStore.from_env(logger)
+        last_end = None
+        if checkpoint:
+            try:
+                last_end = checkpoint.get(key)
+            except CheckpointUnavailable as e:
+                logger.error('Not using the checkpoint this run: {}'.format(e))
+                checkpoint = None
 
-    # parser process
-    for x in range(worker_process):
-        d = Process(target=process_parse_messages,
-                    args=(log_queue, cli_config_vars, if_config_vars, agent_config_vars, messages, datas))
-        d.daemon = True
-        d.start()
-        processes.append(d)
+        windows = plan_windows(logger, last_end, target_end, sampling_interval, if_config_vars['run_interval'])
+        if checkpoint and last_end is None and windows:
+            # first run: save a starting point so a failed first window is retried
+            checkpoint.set(key, windows[0][0])
+        # one pass per window, so the checkpoint moves after each window is sent
+        passes = [[window] for window in windows]
 
-    def term(sig_num, addtion):
-        try:
-            for p in processes:
-                logger.info('process %d terminate' % p.pid)
-                p.terminate()
-
-            logger.info("Process is done with config: {}".format(config_file))
-            time.sleep(1)
-            sys.exit(1)
-        except Exception as e:
-            logger.error(str(e))
-
-    signal.signal(signal.SIGTERM, term)
-
-    # build ThreadPool to send data
     meta_info = {"projects": {}}
-    project_create_lock = Lock()
-    pool_map = ThreadPool(worker_process)
-    pool_map.map_async(process_build_buffer,
-                       [(logger, cli_config_vars, if_config_vars, datas, meta_info, project_create_lock)
-                        for i in range(worker_process)])
-    pool_map.close()
-    pool_map.join()
-
-    # clear all process
-    for p in processes:
-        logger.debug("Wait for worker {} to finish.".format(p.pid))
-        p.join(timeout=worker_timeout)
+    for windows in passes:
+        sent = run_pipeline(logger, log_queue, cli_config_vars, if_config_vars, agent_config_vars, config_file,
+                            windows, meta_info)
+        if agent_config_vars['his_time_range']:
+            continue
+        start_time, end_time = windows[0][0], windows[-1][1]
+        if not sent:
+            if checkpoint:
+                logger.warning('Failed to send data from {} to {}, it will be resent on the next run'.format(
+                    start_time, end_time))
+            else:
+                logger.warning('Failed to send data from {} to {}'.format(start_time, end_time))
+            break
+        if checkpoint:
+            checkpoint.set(key, end_time)
 
     # Set logging to INFO to print end of agent
     logger.setLevel(logging.INFO)
