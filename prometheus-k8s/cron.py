@@ -108,7 +108,8 @@ def main():
         run_job,
         "cron",
         (python_cmp, file_agent, file_agent_log),
-        max_instances=5,
+        max_instances=1,
+        coalesce=True,
         **cron_params,
     )
 
