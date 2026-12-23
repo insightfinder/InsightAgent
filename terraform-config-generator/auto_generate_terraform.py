@@ -67,6 +67,7 @@ from generate_terraform_cli import (
     format_terraform_value,
     convert_keywords_to_log_labels,
     convert_json_keys_to_terraform,
+    generate_incident_resolution_setting_hcl,
     generate_system_settings_config,
     generate_servicenow_env_config,
     _parse_servicenow_entry,
@@ -267,6 +268,28 @@ def fetch_project_mode(session: requests.Session, base: str, username: str,
     return None
 
 
+def fetch_instance_down_setting(session: requests.Session, host: str, username: str,
+                                api_key: str, customer_name: str,
+                                project_name: str) -> Optional[Dict]:
+    """Fetch one project's instance-down notification settings, or None on failure."""
+    resp = fetch_json(
+        session, f"{host.rstrip('/')}/api/external/v1/projects/update",
+        api_headers(username, api_key),
+        {"operation": "display", "projectName": project_name, "customerName": customer_name},
+    )
+    if not (resp and resp.get("success")):
+        return None
+    proj_model = (resp.get("data") or {}).get("projectModelAllJSON") or {}
+    return {
+        "projectName": proj_model.get("projectName", project_name),
+        "instanceDownEnable": proj_model.get("instanceDownEnable", False),
+        "instanceDownDampening": proj_model.get("instanceDownDampening", 3600000),
+        "instanceDownThreshold": proj_model.get("instanceDownThreshold", 3600000),
+        "instanceDownReportNumber": proj_model.get("instanceDownReportNumber", 50),
+        "instanceDownEmails": proj_model.get("instanceDownEmails") or [],
+    }
+
+
 def fetch_project_data(session: requests.Session, host: str, username: str,
                        api_key: str, customer_name: str, project_name: str,
                        is_metric: bool = False,
@@ -325,23 +348,8 @@ def fetch_project_data(session: requests.Session, host: str, username: str,
         result["pattern_id_generation_rule"] = pattern_id_rule
 
     # 8. Instance down notification settings
-    instance_down_resp = fetch_json(
-        session, f"{base}/api/external/v1/projects/update",
-        headers, {"operation": "display", "projectName": project_name,
-                  "customerName": customer_name},
-    )
-    if instance_down_resp and instance_down_resp.get("success"):
-        proj_model = (instance_down_resp.get("data") or {}).get("projectModelAllJSON") or {}
-        result["instance_down"] = {
-            "projectName": proj_model.get("projectName", project_name),
-            "instanceDownEnable": proj_model.get("instanceDownEnable", False),
-            "instanceDownDampening": proj_model.get("instanceDownDampening", 3600000),
-            "instanceDownThreshold": proj_model.get("instanceDownThreshold", 3600000),
-            "instanceDownReportNumber": proj_model.get("instanceDownReportNumber", 50),
-            "instanceDownEmails": proj_model.get("instanceDownEmails") or [],
-        }
-    else:
-        result["instance_down"] = None
+    result["instance_down"] = fetch_instance_down_setting(
+        session, host, username, api_key, customer_name, project_name)
 
     # 9. Process mode (logdedicatedmode API — uses cookie auth)
     result["mode"] = fetch_project_mode(session, base, username, api_key, project_name)
@@ -1217,6 +1225,8 @@ def _generate_l2m_settings_hcl(l2m_settings: List[Dict]) -> List[str]:
                 _l2m_field_bool(lines, jp, "groupingByComponent", "grouping_by_component", "          ")
                 _l2m_field_int(lines,  jp, "aggregationPeriod",   "aggregation_period",    "          ")
                 _l2m_field_int(lines,  jp, "containerType",       "container_type",        "          ")
+                _l2m_field_str(lines,  jp, "defaultInstanceName", "default_instance_name", "          ")
+                _l2m_field_bool(lines, jp, "dataQualityAnomalyMetric", "data_quality_anomaly_metric", "          ")
 
                 dvm = jp.get("derivedValueModel")
                 if dvm and isinstance(dvm, dict):
@@ -1377,6 +1387,8 @@ def generate_project_tf(project_name: str, project_data: Dict,
         'logDetectionSize': 'log_detection_size',
         'logPatternLimitLevel': 'log_pattern_limit_level',
         'logToLogSettingList': 'log_to_log_setting_list',
+        'logToMetricInstanceAggregation': 'log_to_metric_instance_aggregation',
+        'automaticHistoricalLogProcessing': 'automatic_historical_log_processing',
         'maxLogModelSize': 'max_log_model_size',
         'maxWebHookRequestSize': 'max_web_hook_request_size',
         'maximumDetectionWaitTime': 'maximum_detection_wait_time',
@@ -1439,6 +1451,8 @@ def generate_project_tf(project_name: str, project_data: Dict,
 
     if 'componentNameAutoOverwrite' not in settings_data:
         cfg.append('  component_name_auto_overwrite = true')
+
+    cfg.extend(generate_incident_resolution_setting_hcl(settings_data))
 
     # Process mode (from /api/v1/logdedicatedmode)
     mode = project_data.get("mode")
@@ -2029,11 +2043,16 @@ def write_file(path: str, content: str, dry_run: bool = False) -> None:
 def process_system(session: requests.Session, env_name: str, env_cfg: Dict,
                    system: Dict, output_dir: str, delay: float,
                    dry_run: bool,
-                   allowed_projects: Optional[set] = None) -> Dict[str, int]:
+                   allowed_projects: Optional[set] = None,
+                   system_settings_only: bool = False) -> Dict[str, int]:
     """Generate all Terraform files for one system. Returns stats.
 
     allowed_projects: if set, only process projects whose names are in this set.
                       None means process all projects (subject to type filter).
+    system_settings_only: only write system_settings.tf. Projects are still listed (for
+                      depends_on) and their instance-down settings fetched (for
+                      instance_down_notification), but no other project data is fetched
+                      and no project/wrapper files are written.
     """
     system_name = get_system_display_name(system)
     system_id = get_system_id(system)
@@ -2126,8 +2145,11 @@ def process_system(session: requests.Session, env_name: str, env_cfg: Dict,
 
     # --- Pre-fetch all project data so ServiceNow detection is based on actual API
     #     response, not just cloudType (which may be missing/incorrect in some envs) ---
-    print(f"    Pre-fetching project data ({len(projects)} projects)...")
     prefetched: Dict[str, Any] = {}   # project_name -> project_data
+    if system_settings_only:
+        print(f"    Fetching instance-down settings ({len(projects)} projects)...")
+    else:
+        print(f"    Pre-fetching project data ({len(projects)} projects)...")
     # NOTE: uses all_metric_projects (not the filtered metric_projects_list) so that
     # LogFrequency projects — excluded from metric-projects/ generation but still
     # genuinely dataType=="Metric" — are still treated as metric for API-calling
@@ -2148,6 +2170,12 @@ def process_system(session: requests.Session, env_name: str, env_cfg: Dict,
     for proj in projects:
         project_name = proj.get("projectName") or proj.get("name") or ""
         if not project_name:
+            continue
+        if system_settings_only:
+            prefetched[project_name] = {"instance_down": fetch_instance_down_setting(
+                session, base_url, username, api_key, username, project_name)}
+            if delay > 0:
+                time.sleep(delay)
             continue
         is_metric = project_name in metric_project_names
         proj_data_type = (proj.get("dataType") or "log").lower()
@@ -2224,7 +2252,7 @@ def process_system(session: requests.Session, env_name: str, env_cfg: Dict,
         idx = present_modules.index(module_name)
         return f"module.{present_modules[idx - 1]}" if idx > 0 else None
 
-    if log_projects_list:
+    if log_projects_list and not system_settings_only:
         write_file(os.path.join(system_dir, "log_projects.tf"),
                    _log_projects_tf(has_servicenow, depends_on=_depends_on_for("log_projects")), dry_run)
         write_file(os.path.join(log_projects_dir, "versions.tf"),
@@ -2232,7 +2260,7 @@ def process_system(session: requests.Session, env_name: str, env_cfg: Dict,
         write_file(os.path.join(log_projects_dir, "variables.tf"),
                    _log_projects_variables_tf(has_servicenow), dry_run)
 
-    if metric_projects_list:
+    if metric_projects_list and not system_settings_only:
         write_file(os.path.join(system_dir, "metric_projects.tf"),
                    _metric_projects_tf(depends_on=_depends_on_for("metric_projects")), dry_run)
         write_file(os.path.join(metric_projects_dir, "versions.tf"),
@@ -2240,7 +2268,7 @@ def process_system(session: requests.Session, env_name: str, env_cfg: Dict,
         write_file(os.path.join(metric_projects_dir, "variables.tf"),
                    _metric_projects_variables_tf(), dry_run)
 
-    if l2m_projects_list:
+    if l2m_projects_list and not system_settings_only:
         write_file(os.path.join(system_dir, "l2m_projects.tf"),
                    _l2m_projects_tf(depends_on=_depends_on_for("l2m_projects")), dry_run)
         write_file(os.path.join(l2m_projects_dir, "versions.tf"),
@@ -2248,7 +2276,7 @@ def process_system(session: requests.Session, env_name: str, env_cfg: Dict,
         write_file(os.path.join(l2m_projects_dir, "variables.tf"),
                    _l2m_projects_variables_tf(), dry_run)
 
-    if trace_projects_list:
+    if trace_projects_list and not system_settings_only:
         write_file(os.path.join(system_dir, "trace_projects.tf"),
                    _trace_projects_tf(depends_on=_depends_on_for("trace_projects")), dry_run)
         write_file(os.path.join(trace_projects_dir, "versions.tf"),
@@ -2256,7 +2284,7 @@ def process_system(session: requests.Session, env_name: str, env_cfg: Dict,
         write_file(os.path.join(trace_projects_dir, "variables.tf"),
                    _trace_projects_variables_tf(), dry_run)
 
-    if change_events_projects_list:
+    if change_events_projects_list and not system_settings_only:
         write_file(os.path.join(system_dir, "change_events_projects.tf"),
                    _change_events_projects_tf(has_change_events_servicenow, depends_on=_depends_on_for("change_events_projects")), dry_run)
         write_file(os.path.join(change_events_projects_dir, "versions.tf"),
@@ -2264,7 +2292,7 @@ def process_system(session: requests.Session, env_name: str, env_cfg: Dict,
         write_file(os.path.join(change_events_projects_dir, "variables.tf"),
                    _change_events_projects_variables_tf(has_change_events_servicenow), dry_run)
 
-    if incident_projects_list:
+    if incident_projects_list and not system_settings_only:
         write_file(os.path.join(system_dir, "incident_projects.tf"),
                    _incident_projects_tf(depends_on=_depends_on_for("incident_projects")), dry_run)
         write_file(os.path.join(incident_projects_dir, "versions.tf"),
@@ -2304,6 +2332,10 @@ def process_system(session: requests.Session, env_name: str, env_cfg: Dict,
         )
         write_file(os.path.join(system_dir, "system_settings.tf"),
                    sys_settings_content + "\n", dry_run)
+
+    if system_settings_only:
+        return {"projects": 0, "skipped": 0, "metric_projects": 0, "metric_skipped": 0,
+                "l2m_projects": 0, "l2m_skipped": 0}
 
     # --- Generate per-project files from pre-fetched data ---
     log_generated = 0

@@ -1,0 +1,9 @@
+# Files that hold live credentials — never commit these
+sync_targets.yaml
+*.local.yaml
+
+# Generated output (may contain webhooks / integration settings)
+TerraformFiles/
+sample_*.json
+.poll_state.json
+__pycache__/
