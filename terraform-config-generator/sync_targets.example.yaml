@@ -1,0 +1,69 @@
+# Template for sync_targets.yaml, the registry used by sync_environments.py and
+# poll_new_l2m_projects.py.
+#
+#   cp sync_targets.example.yaml sync_targets.yaml
+#
+# Then fill in real values. sync_targets.yaml is gitignored because it holds live
+# license keys: never commit it, and never put real values in this example file.
+#
+# The key of each entry is its alias: `my-prod` below is run as `sync-my-prod`.
+# Every output_dir / bic_projects_file is relative to the Terraform repo root
+# (the parent of the folder that holds these scripts).
+
+systems:
+  my-prod:
+    output_dir: "Customer/Prod"                       # existing Terraform folder to update
+    base_url: https://app.insightfinder.com
+    username: YOUR_USERNAME
+    licensekey: "YOUR_LICENSE_KEY"
+    system_name: "My System Prod"                     # exact system display name in the UI
+    project_types: ["log", "metric", "alert", "trace", "deployment", "incident"]
+    only_include_escalated_ignored: false             # default true
+    disable_metric_collection: true                   # default false
+
+  my-staging:
+    output_dir: "Customer/Staging"
+    base_url: https://stg.insightfinder.com
+    username: YOUR_USERNAME
+    licensekey: "YOUR_LICENSE_KEY"
+    system_name: "My System Staging"
+    project_types: ["log", "metric", "alert", "trace", "deployment", "incident"]
+    only_include_escalated_ignored: true
+    disable_metric_collection: false
+    only_include_metrics: ["Alert Volume"]            # optional metric-name allowlist
+    delay: 0                                          # optional seconds between projects
+    # Only used by poll_new_l2m_projects.py:
+    poll_enabled: false
+    poll_interval_minutes: 20
+    master_log_template: "log-projects/template.tf"       # relative to output_dir
+    master_l2m_template: "l2m-projects/template_l2m.tf"   # relative to output_dir
+
+servicenow:
+  servicenow-my-prod:
+    output_dir: "Customer/servicenow-prod"
+    file: main.tf
+    block: locals                                     # block in `file` holding the fields
+    system_name: "My System Prod"
+    # Optional: only when project_configs is split into project_configs_bic and
+    # project_configs_regular. Lists the projects that belong in the bic half.
+    # bic_projects_file: "Customer/Prod/project_name.json"
+    default_host: prod                                # used unless --host is given
+    hosts:
+      prod: {base_url: https://app.insightfinder.com, username: YOUR_USERNAME, licensekey: "YOUR_LICENSE_KEY"}
+      stg:  {base_url: https://stg.insightfinder.com, username: YOUR_USERNAME, licensekey: "YOUR_LICENSE_KEY"}
+
+slack:
+  slack-my-prod:
+    output_dir: "Customer/slack-prod"
+    file: main.tf
+    block: locals
+    system_name: "My System Prod"
+    default_host: prod
+    hosts:
+      prod: {base_url: https://app.insightfinder.com, username: YOUR_USERNAME, licensekey: "YOUR_LICENSE_KEY"}
+
+# Filesystem mirrors between two `systems` aliases (no API calls).
+copy_pairs:
+  - name: my-prod-to-staging
+    from: my-prod
+    to: my-staging

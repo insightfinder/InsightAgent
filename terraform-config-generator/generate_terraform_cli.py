@@ -172,6 +172,37 @@ def convert_json_keys_to_terraform(json_keys_data, summary_settings=None, metafi
     return json_key_settings
 
 
+# incidentResolutionSetting API key -> incident_resolution_setting attribute
+INCIDENT_RESOLUTION_FIELDS = [
+    ('enabled', 'enabled'),
+    ('coreIdPath', 'core_id_path'),
+    ('coreStatusPath', 'core_status_path'),
+    ('activeStatus', 'active_status'),
+    ('resolvedStatus', 'resolved_status'),
+    ('lookbackWindowMins', 'lookback_window_mins'),
+]
+
+
+def generate_incident_resolution_setting_hcl(settings_data):
+    """Build incident_resolution_setting = {...} HCL lines from project settings.
+
+    The provider requires every nested attribute once the block is set, so the
+    block is only emitted when the API returns all of them.
+    """
+    irs = settings_data.get('incidentResolutionSetting')
+    if not isinstance(irs, dict) or any(irs.get(k) is None for k, _ in INCIDENT_RESOLUTION_FIELDS):
+        return []
+
+    lines = ['', '  incident_resolution_setting = {']
+    for api_key, tf_key in INCIDENT_RESOLUTION_FIELDS:
+        value = irs[api_key]
+        if api_key == 'lookbackWindowMins':
+            value = int(value)
+        lines.append(f'    {tf_key:<20} = {format_terraform_value(value)}')
+    lines.append('  }')
+    return lines
+
+
 def _sn_safe_name(account, service_host):
     """Generate a safe Terraform resource/variable name suffix from account and service host."""
     try:
@@ -199,6 +230,7 @@ def _parse_project_configs(raw: dict) -> dict:
             "enable_incident_resolve_update": bool(pc.get("enableIncidentResolveUpdate", False)),
             "enable_incident_field_sync": bool(pc.get("enableIncidentFieldSync", False)),
             "enable_metric_value_update": bool(pc.get("enableMetricValueUpdate", False)),
+            "enable_ticket_state_sync": bool(pc.get("enableTicketStateSync", False)),
             "configuration_item": pc.get("configurationItem", ""),
         }
     return result
@@ -250,6 +282,7 @@ def _parse_servicenow_entry(entry):
         "options": [],
         "content_option": [],
         "service_now_field": entry.get("serviceNowField", ""),
+        "service_now_llm_recommendation_field": entry.get("serviceNowLLMRecommendationField", ""),
         "content_source": entry.get("contentSource", ""),
         "trigger_window_in_mills": 0,
         "enable_feedback_collect": bool(entry.get("enableServiceNowFeedbackCollect", False)),
@@ -295,6 +328,8 @@ def _parse_servicenow_entry(entry):
             config["content_option"] = [str(co) for co in configs.get("contentOption", [])]
             if not config["service_now_field"]:
                 config["service_now_field"] = configs.get("serviceNowField", "")
+            if not config["service_now_llm_recommendation_field"]:
+                config["service_now_llm_recommendation_field"] = configs.get("serviceNowLLMRecommendationField", "")
             if not config["content_source"]:
                 config["content_source"] = configs.get("contentSource", "")
             trigger = configs.get("triggerWindowInMills", 0)
@@ -442,6 +477,10 @@ def generate_servicenow_env_config(sn_entries, include_provider=True, base_url="
             escaped = config["service_now_field"].replace('"', '\\"')
             lines.append(f'  service_now_field = "{escaped}"')
 
+        if config.get("service_now_llm_recommendation_field"):
+            escaped = config["service_now_llm_recommendation_field"].replace('"', '\\"')
+            lines.append(f'  service_now_llm_recommendation_field = "{escaped}"')
+
         if config.get("content_source"):
             escaped = config["content_source"].replace('"', '\\"')
             lines.append(f'  content_source = "{escaped}"')
@@ -474,6 +513,7 @@ def generate_servicenow_env_config(sn_entries, include_provider=True, base_url="
                 lines.append(f'      enable_incident_resolve_update            = {str(pc["enable_incident_resolve_update"]).lower()}')
                 lines.append(f'      enable_incident_field_sync                = {str(pc.get("enable_incident_field_sync", False)).lower()}')
                 lines.append(f'      enable_metric_value_update                = {str(pc.get("enable_metric_value_update", False)).lower()}')
+                lines.append(f'      enable_ticket_state_sync                  = {str(pc.get("enable_ticket_state_sync", False)).lower()}')
                 ci_e = pc.get("configuration_item", "").replace('"', '\\"')
                 lines.append(f'      configuration_item                        = "{ci_e}"')
                 lines.append('    }')
@@ -836,10 +876,10 @@ def generate_terraform_config(project_name, settings_data, keywords_data, servic
         'customSetting': 'custom_setting',
         'dailyModelSpan': 'daily_model_span',
         'disableLogCompressEvent': 'disable_log_compress_event',
+        'disableLogProcessingFlag': 'disable_log_processing_flag',
         'disableModelKeywordStatsCollection': 'disable_model_keyword_stats_collection',
         'emailSetting': 'email_setting',
         'enableAnomalyScoreEscalation': 'enable_anomaly_score_escalation',
-        'enableComponentLevelDetection': 'enable_component_level_detection',
         'enableHotEvent': 'enable_hot_event',
         'enableNewAlertEmail': 'enable_new_alert_email',
         'enableStreamDetection': 'enable_stream_detection',
@@ -854,6 +894,8 @@ def generate_terraform_config(project_name, settings_data, keywords_data, servic
         'ignoreInstanceForKB': 'ignore_instance_for_kb',
         'incidentPredictionEventLimit': 'incident_prediction_event_limit',
         'incidentPredictionWindow': 'incident_prediction_window',
+        'incidentPriorityByAnomalyScoreSetting': 'incident_priority_by_anomaly_score_setting',
+        'incidentPriorityCapSetting': 'incident_priority_cap_setting',
         'incidentRelationSearchWindow': 'incident_relation_search_window',
         'instanceConvertFlag': 'instance_convert_flag',
         'instanceDownEnable': 'instance_down_enable',
@@ -870,6 +912,8 @@ def generate_terraform_config(project_name, settings_data, keywords_data, servic
         'logDetectionSize': 'log_detection_size',
         'logPatternLimitLevel': 'log_pattern_limit_level',
         'logToLogSettingList': 'log_to_log_setting_list',
+        'logToMetricInstanceAggregation': 'log_to_metric_instance_aggregation',
+        'automaticHistoricalLogProcessing': 'automatic_historical_log_processing',
         'maxLogModelSize': 'max_log_model_size',
         'maxWebHookRequestSize': 'max_web_hook_request_size',
         'maximumDetectionWaitTime': 'maximum_detection_wait_time',
@@ -877,7 +921,9 @@ def generate_terraform_config(project_name, settings_data, keywords_data, servic
         'maximumThreads': 'maximum_threads',
         'minIncidentPredictionWindow': 'min_incident_prediction_window',
         'minValidModelSpan': 'min_valid_model_span',
+        'modelKeywordSegmentK': 'model_keyword_segment_k',
         'modelKeywordSetting': 'model_keyword_setting',
+        'modelMatchThreshold': 'model_match_threshold',
         'multiHopSearchLevel': 'multi_hop_search_level',
         'multiHopSearchLimit': 'multi_hop_search_limit',
         'multiLineFlag': 'multi_line_flag',
@@ -898,6 +944,7 @@ def generate_terraform_config(project_name, settings_data, keywords_data, servic
         'proxy': 'proxy',
         'rareAnomalyType': 'rare_anomaly_type',
         'rareEventAlertThresholds': 'rare_event_alert_thresholds',
+        'rareEventAutoIncidentFlag': 'rare_event_auto_incident_flag',
         'rareNumberLimit': 'rare_number_limit',
         'rootCauseCountThreshold': 'root_cause_count_threshold',
         'rootCauseLogMessageSearchRange': 'root_cause_log_message_search_range',
@@ -932,6 +979,8 @@ def generate_terraform_config(project_name, settings_data, keywords_data, servic
 
     if 'componentNameAutoOverwrite' not in settings_data:
         config.append('  component_name_auto_overwrite = true')
+
+    config.extend(generate_incident_resolution_setting_hcl(settings_data))
 
     # Add ServiceNow settings if present
     if servicenow_data:
@@ -1138,6 +1187,7 @@ def generate_system_settings_config(system_name: str, kb_global_data: dict | Non
             ('maxNotificationDelayTolerance',       'max_notification_delay_tolerance'),
             ('metricCoOccurrenceBufferMs',          'metric_co_occurrence_buffer_ms'),
             ('anomalyScoreNotificationMinDelta',    'anomaly_score_notification_min_delta'),
+            ('enableConsolidationForDampenedIncident', 'enable_consolidation_for_dampened_incident'),
         ]
         # anomalyScoreNotificationSensitivity is intentionally NOT emitted here: it's
         # Computed-only (read-only) in the provider schema and cannot be set via config.
@@ -1160,6 +1210,29 @@ def generate_system_settings_config(system_name: str, kb_global_data: dict | Non
         consolidation_algos = notifications_data.get('enabledConsolidationAlgorithms')
         if consolidation_algos is not None:
             lines.append(f'    enabled_consolidation_algorithms = {_format_string_list(consolidation_algos)}')
+
+        # Component scope lists for component-level consolidation/dampening (empty = every component)
+        for api_key, tf_key in [('componentLevelIncidentConsolidationComponents', 'component_level_incident_consolidation_components'),
+                                 ('componentLevelDampeningComponents', 'component_level_dampening_components')]:
+            val = notifications_data.get(api_key)
+            if val is not None:
+                lines.append(f'    {tf_key} = {_format_string_list(val)}')
+
+        # emailConfigPerProjectMap — map of project name to per-project email options
+        email_cfgs = notifications_data.get('emailConfigPerProjectMap')
+        if email_cfgs is not None:
+            if not email_cfgs:
+                lines.append('    email_config_per_project = {}')
+            else:
+                lines.append('    email_config_per_project = {')
+                for proj in sorted(email_cfgs):
+                    cfg = email_cfgs[proj] or {}
+                    pname = str(proj).replace('\\', '\\\\').replace('"', '\\"')
+                    send_desc = format_terraform_value(bool(cfg.get('sendMetricDescriptionForLogToMetricIncident', False)))
+                    lines.append(f'      "{pname}" = {{')
+                    lines.append(f'        send_metric_description_for_log_to_metric_incident = {send_desc}')
+                    lines.append('      }')
+                lines.append('    }')
 
         # Complex map fields serialized as JSON strings
         # incident_count_threshold is always emitted (empty map default) so a
@@ -1263,6 +1336,10 @@ def generate_system_settings_config(system_name: str, kb_global_data: dict | Non
             for r_idx, rule in enumerate(ccr):
                 r_is_last = r_idx == len(ccr) - 1
                 lines.append('      {')
+
+                # pri — run the rule before all other consolidation algorithms
+                if 'pri' in rule:
+                    lines.append(f'        priority = {format_terraform_value(bool(rule.get("pri")))}')
 
                 # project_entries
                 project_entries = rule.get('projectEntries') or []

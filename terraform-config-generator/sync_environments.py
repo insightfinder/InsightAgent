@@ -14,9 +14,11 @@ background on why folders that look like duplicates are often different live hos
 
 Usage:
   python3 sync_environments.py list
-  python3 sync_environments.py sync-<alias> [--host <name>] [--dry-run] [--prune]
-  python3 sync_environments.py sync-all [--dry-run] [--prune]
-  python3 sync_environments.py copy <pair-name> [--dry-run] [--prune]
+  python3 sync_environments.py sync-<alias> [--host <name>] [--dry-run] [--prune] [--current-only]
+                                            [--system-settings-only | --project <name> ...]
+  python3 sync_environments.py sync-all [--dry-run] [--prune] [--current-only] [--system-settings-only]
+  python3 sync_environments.py copy <pair-name> [--dry-run] [--prune] [--current-only]
+                                            [--system-settings-only | --project <name> ...]
   python3 sync_environments.py fetch-l2m-ids-<alias> [--dry-run]
 
 Examples:
@@ -24,6 +26,13 @@ Examples:
   python3 sync_environments.py sync-servicenow-nbcuat-system --host stg
   python3 sync_environments.py copy nbcuat-prod-to-stage --dry-run
   python3 sync_environments.py sync-all
+  python3 sync_environments.py sync-nbcuat-stageinfra --system-settings-only
+    Regenerates only system_settings.tf. Skips the full per-project fetch (only each
+    project's instance-down setting is read, for instance_down_notification).
+  python3 sync_environments.py sync-nbcuat-stageinfra --project Conviva-Alerts-Stage
+    Regenerates only that project's file (repeat --project for more). system_settings.tf,
+    the *_projects.tf wrappers, and every other project file are left alone, and no
+    file is reported stale or pruned.
   python3 sync_environments.py fetch-l2m-ids-nbcuat-stageinfra
     Refreshes <output_dir>/l2m-component-ids.auto.tfvars for a `systems` alias —
     the per-project Global_ component ids used by l2m-projects/*.tf's
@@ -59,6 +68,12 @@ except ImportError:
     print("Missing dependency: pyyaml. Install with: pip install pyyaml", file=sys.stderr)
     raise
 
+try:
+    import hcl2
+except ImportError:
+    # Optional: without it, ordering-only differences are written like any other change.
+    hcl2 = None
+
 sys.path.insert(0, str(Path(__file__).parent))
 
 from auto_generate_terraform import (
@@ -69,6 +84,7 @@ from auto_generate_terraform import (
     fetch_servicenow_env_configs,
     fetch_slack_env_configs,
     _build_system_id_to_name,
+    tf_resource_name,
 )
 from check_project_sync import (
     find_block_end,
@@ -92,6 +108,66 @@ WRAPPER_FILES = [
     "trace_projects.tf", "change_events_projects.tf", "incident_projects.tf",
 ]
 EXTRA_SAFE_FILES = ["system_settings.tf"]
+
+# Attributes the provider models as sets: element order carries no meaning, so a
+# re-fetch that only returns them in a different order is not a change.
+SET_ATTRIBUTES = {
+    "json_key_settings", "l2m_settings", "log_label_settings", "holiday_settings",
+    "project_level_dampening_periods", "project_level_dampening_windows",
+    "system_names", "options", "content_option",
+}
+
+
+_JSONENCODE_RE = re.compile(r'^\$\{jsonencode\((.*)\)\}$', re.DOTALL)
+
+
+def _canonical_hcl(value: Any, key: Optional[str] = None) -> Any:
+    if isinstance(value, str) and hcl2 is not None:
+        # jsonencode(...) is a plain string to hcl2; parse its argument so key order
+        # and spacing inside it ("a" : 1 vs "a": 1) don't count as a change.
+        m = _JSONENCODE_RE.match(value)
+        if m:
+            try:
+                return {"jsonencode": _canonical_hcl(hcl2.loads(f"v = {m.group(1)}\n")["v"], key)}
+            except Exception:
+                return value
+    if isinstance(value, dict):
+        return {k: _canonical_hcl(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        items = [_canonical_hcl(v) for v in value]
+        if key in SET_ATTRIBUTES:
+            items.sort(key=lambda v: json.dumps(v, sort_keys=True))
+        return items
+    return value
+
+
+def same_ignoring_order(old_text: str, new_text: str) -> bool:
+    """True when two HCL texts differ only in map key order or set element order.
+    Ordered lists (e.g. resolution_code_rules) still compare position by position."""
+    if old_text == new_text:
+        return True
+    if hcl2 is None:
+        return False
+    try:
+        return _canonical_hcl(hcl2.loads(old_text)) == _canonical_hcl(hcl2.loads(new_text))
+    except Exception:
+        return False
+
+
+def existing_entry_order(body: str, block_name: str, key_pattern: str) -> List[Any]:
+    """Keys of the entries in an existing `block_name = {...}` / `[...]` block, in file
+    order, so a sync can keep that order and only add/remove/edit what changed."""
+    m = re.search(r'^  ' + re.escape(block_name) + r'[ \t]*=[ \t]*[\[{]', body, re.MULTILINE)
+    if not m:
+        return []
+    block = body[m.end() - 1:find_block_end(body, m.end() - 1)]
+    return re.findall(key_pattern, block, re.MULTILINE)
+
+
+def order_like(items: List[Any], key_fn, existing: List[Any]) -> List[Any]:
+    """Sort items to follow the existing file order; new items go last, alphabetically."""
+    pos = {k: i for i, k in enumerate(existing)}
+    return sorted(items, key=lambda it: (pos.get(key_fn(it), len(pos)), str(key_fn(it)).lower()))
 
 
 class SyncError(Exception):
@@ -128,7 +204,9 @@ def output_path(entry: Dict[str, Any]) -> Path:
 # ---------------------------------------------------------------------------
 
 def sync_system_target(alias: str, entry: Dict[str, Any], dry_run: bool,
-                        prune: bool, no_ssl_verify: bool) -> Dict[str, int]:
+                        prune: bool, no_ssl_verify: bool, current_only: bool = False,
+                        system_settings_only: bool = False,
+                        projects: Optional[List[str]] = None) -> Dict[str, int]:
     for field in ("base_url", "username", "licensekey", "system_name", "output_dir"):
         if not entry.get(field):
             raise SyncError(f"{alias}: missing/blank {field!r} in sync_targets.yaml")
@@ -157,22 +235,43 @@ def sync_system_target(alias: str, entry: Dict[str, Any], dry_run: bool,
             f"{len(systems)} owned system(s) on {env_cfg['base_url']}"
         )
 
+    if projects:
+        live_names = {p.get("projectName") or p.get("name") or ""
+                      for p in _get_projects_for_system(target_system)}
+        missing = [n for n in projects if n not in live_names]
+        if missing:
+            raise SyncError(
+                f"{alias}: project(s) not found in system {entry['system_name']!r}: "
+                + ", ".join(repr(n) for n in missing)
+            )
+
     tmp_root = tempfile.mkdtemp(prefix="sync_env_")
     try:
         tmp_env_name = "_sync"
         stats = process_system(
             session, tmp_env_name, env_cfg, target_system, tmp_root,
             delay=entry.get("delay", 0), dry_run=False,
+            allowed_projects=set(projects) if projects else None,
+            system_settings_only=system_settings_only,
         )
         tmp_system_dir = os.path.join(tmp_root, tmp_env_name, entry["system_name"])
         written, stale = copy_generated_subset(
             Path(tmp_system_dir), output_path(entry), dry_run=dry_run, prune=prune,
+            current_only=current_only, system_settings_only=system_settings_only,
+            only_projects=projects,
         )
         print(f"    {'Would write' if dry_run else 'Wrote'} {len(written)} file(s).")
         for path in stale:
             print(f"    [STALE] {path}" + ("" if prune else " (use --prune to remove)"))
-        if not dry_run:
+        if not dry_run and system_settings_only:
+            terraform_fmt([Path(p) for p in written])
+        elif not dry_run:
             apply_l2m_component_id_vars(output_path(entry))
+            out = output_path(entry)
+            terraform_fmt([Path(p) for p in written] + [
+                *(out / "l2m-projects").glob("*.tf"), out / "l2m_projects.tf",
+                out / "l2m_component_id_variables.tf", out / "l2m-component-ids.auto.tfvars",
+            ])
         return stats
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
@@ -184,6 +283,7 @@ def sync_system_target(alias: str, entry: Dict[str, Any], dry_run: bool,
 
 _L2M_LABEL_RE = re.compile(r'resource\s+"insightfinder_metric_project"\s+"([a-zA-Z0-9_]+)"')
 _L2M_PROJECT_NAME_RE = re.compile(r'\bproject_name\s*=\s*"([^"]+)"')
+_EMPTY_ESCALATE_RE = re.compile(r'(escalate_incident_components\s*=\s*)\[\s*(?:""\s*)?\]')
 _L2M_VARFILE_LINE_RE = re.compile(r'^([a-zA-Z0-9_]+)_id\s*=\s*"(Global_[0-9a-f]+)"\s*$')
 
 
@@ -393,13 +493,18 @@ def apply_l2m_component_id_vars(output_dir: Path) -> None:
 
     converted = []
     for label, info in sorted(state.items()):
+        path: Path = info["path"]
+        content = path.read_text(encoding="utf-8")
+        new_content = content
         if info["literal_id"]:
-            path: Path = info["path"]
-            content = path.read_text(encoding="utf-8")
-            new_content = content.replace(f'"{info["literal_id"]}"', f"var.{label}_id")
-            if new_content != content:
-                path.write_text(new_content, encoding="utf-8")
-                converted.append(label)
+            new_content = new_content.replace(f'"{info["literal_id"]}"', f"var.{label}_id")
+        # The live API can return an empty escalation list; the project's own Global_ id
+        # is what an empty value means (see the provider's auto_escalate), so keep the
+        # var wiring instead of writing [""] over it.
+        new_content = _EMPTY_ESCALATE_RE.sub(rf'\1[var.{label}_id]', new_content)
+        if new_content != content:
+            path.write_text(new_content, encoding="utf-8")
+            converted.append(label)
 
     varnames = [f"{label}_id" for label in sorted(state)]
 
@@ -617,8 +722,105 @@ def _remap_customer_names(text: str, from_customer: str, to_customer: str) -> st
     return pattern.sub(lambda m: f'{m.group(1)}{m.group(2)}"{to_customer}"', text)
 
 
+def terraform_fmt(paths: List[Path]) -> None:
+    """Best-effort `terraform fmt` of the files a sync wrote, so a real change shows up
+    as a small diff against the (fmt'd) committed file instead of a whole-file rewrite."""
+    tf_paths = [str(p) for p in paths if str(p).endswith((".tf", ".tfvars")) and Path(p).is_file()]
+    if not tf_paths or shutil.which("terraform") is None:
+        return
+    import subprocess
+    subprocess.run(["terraform", "fmt", *tf_paths], check=False,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _object_entries(inner: str) -> List[Tuple[int, int]]:
+    """(start, end) spans of the top-level `{...}` entries in a list body."""
+    spans, i, in_str = [], 0, False
+    while i < len(inner):
+        c = inner[i]
+        if in_str:
+            if c == '\\':
+                i += 2
+                continue
+            in_str = c != '"'
+        elif c == '"':
+            in_str = True
+        elif c == '{':
+            end = find_block_end(inner, i)
+            spans.append((i, end))
+            i = end
+            continue
+        i += 1
+    return spans
+
+
+def _entry_identity(entry: str) -> str:
+    # The first attribute line (e.g. `json_key = "a->b"`) identifies a set entry.
+    for line in entry[1:].splitlines():
+        if line.strip():
+            return " ".join(line.split())
+    return entry
+
+
+def preserve_set_order(old_text: str, new_text: str) -> str:
+    """Reorder the entries of set-typed object lists (json_key_settings, l2m_settings, ...)
+    in new_text to follow old_text, so rewriting a file for a real change doesn't also
+    shuffle every entry. Entries not in old_text go last, in generated order."""
+    for attr in sorted(SET_ATTRIBUTES):
+        pattern = re.compile(r'^[ \t]*' + re.escape(attr) + r'[ \t]*=[ \t]*\[', re.MULTILINE)
+        m_old, m_new = pattern.search(old_text), pattern.search(new_text)
+        if not m_old or not m_new:
+            continue
+        old_open = m_old.end() - 1
+        old_inner = old_text[old_open + 1:find_block_end(old_text, old_open) - 1]
+        old_pos = {}
+        for a, b in _object_entries(old_inner):
+            old_pos.setdefault(_entry_identity(old_inner[a:b]), len(old_pos))
+
+        new_open = m_new.end() - 1
+        new_close = find_block_end(new_text, new_open) - 1
+        inner = new_text[new_open + 1:new_close]
+        spans = _object_entries(inner)
+        if not spans or not old_pos:
+            continue
+        entries = [inner[a:b] for a, b in spans]
+        ordered = sorted(range(len(entries)),
+                         key=lambda i: (old_pos.get(_entry_identity(entries[i]), len(old_pos)), i))
+        rebuilt, prev = [], 0
+        for (a, b), idx in zip(spans, ordered):
+            rebuilt.append(inner[prev:a])
+            rebuilt.append(entries[idx])
+            prev = b
+        rebuilt.append(inner[prev:])
+        new_text = new_text[:new_open + 1] + "".join(rebuilt) + new_text[new_close:]
+    return new_text
+
+
+def _keep_l2m_id_wiring(old_text: str, new_text: str) -> str:
+    """A regen writes literal Global_ ids into l2m-projects files; when the existing file
+    already uses var.<label>_id, apply that same wiring up front (as
+    apply_l2m_component_id_vars would afterwards) so the two compare equal."""
+    label_m = _L2M_LABEL_RE.search(new_text)
+    if not label_m:
+        return new_text
+    var = f"var.{label_m.group(1)}_id"
+    if var not in old_text:
+        return new_text
+    if len(set(re.findall(r'"(Global_[0-9a-f]+)"', new_text))) == 1:
+        new_text = re.sub(r'"Global_[0-9a-f]+"', var, new_text)
+    return _EMPTY_ESCALATE_RE.sub(rf'\1[{var}]', new_text)
+
+
+def _unchanged_ignoring_order(dst_path: Path, new_text: str) -> bool:
+    """True when dst_path already holds new_text, up to ordering — leave it untouched."""
+    return dst_path.is_file() and same_ignoring_order(dst_path.read_text(encoding="utf-8"), new_text)
+
+
 def copy_generated_subset(src_dir: Path, dst_dir: Path, dry_run: bool, prune: bool,
-                           customer_remap: Optional[Tuple[str, str]] = None) -> Tuple[List[str], List[str]]:
+                           customer_remap: Optional[Tuple[str, str]] = None,
+                           current_only: bool = False,
+                           system_settings_only: bool = False,
+                           only_projects: Optional[List[str]] = None) -> Tuple[List[str], List[str]]:
     """Copy the generated-file subset from src_dir into dst_dir.
 
     Never touches anything outside WRAPPER_FILES / EXTRA_SAFE_FILES / PROJECT_SUBDIRS.
@@ -631,24 +833,42 @@ def copy_generated_subset(src_dir: Path, dst_dir: Path, dry_run: bool, prune: bo
     copies between two different `systems` entries (the `copy` command); a
     `sync-<alias>` run never needs this since source and destination are the
     same environment.
+
+    current_only: only update project files that already exist in dst_dir — new
+    upstream projects are not added, and the wrapper *_projects.tf files are left as
+    they are. system_settings.tf is still updated when it exists.
+
+    system_settings_only: only copy system_settings.tf; project files and wrappers are
+    left as they are.
+
+    only_projects: project names — only copy those projects' files. system_settings.tf,
+    the wrappers, and all other project files are left as they are, and nothing is
+    reported stale or pruned (the rest of the folder is out of scope, not stale).
     """
     written: List[str] = []
     stale: List[str] = []
+    only_files = {tf_resource_name(n) + ".tf" for n in only_projects} if only_projects else None
 
     if not dry_run:
         dst_dir.mkdir(parents=True, exist_ok=True)
 
-    for fname in WRAPPER_FILES + EXTRA_SAFE_FILES:
+    top_level_files = [] if only_files else EXTRA_SAFE_FILES if system_settings_only else WRAPPER_FILES + EXTRA_SAFE_FILES
+    for fname in top_level_files:
         src_path = src_dir / fname
         dst_path = dst_dir / fname
+        if current_only and (fname in WRAPPER_FILES or not dst_path.is_file()):
+            continue
         if src_path.is_file():
+            text = src_path.read_text(encoding="utf-8")
+            if customer_remap and fname == "system_settings.tf":
+                text = _remap_customer_names(text, *customer_remap)
+            if _unchanged_ignoring_order(dst_path, text):
+                continue
+            if dst_path.is_file():
+                text = preserve_set_order(dst_path.read_text(encoding="utf-8"), text)
             written.append(str(dst_path))
             if not dry_run:
-                if customer_remap and fname == "system_settings.tf":
-                    text = _remap_customer_names(src_path.read_text(encoding="utf-8"), *customer_remap)
-                    dst_path.write_text(text, encoding="utf-8")
-                else:
-                    shutil.copyfile(src_path, dst_path)
+                dst_path.write_text(text, encoding="utf-8")
         elif dst_path.is_file():
             if prune:
                 stale.append(f"{dst_path} (removed)")
@@ -657,21 +877,36 @@ def copy_generated_subset(src_dir: Path, dst_dir: Path, dry_run: bool, prune: bo
             else:
                 stale.append(str(dst_path))
 
-    for subdir in PROJECT_SUBDIRS:
+    for subdir in ([] if system_settings_only else PROJECT_SUBDIRS):
         src_sub = src_dir / subdir
         dst_sub = dst_dir / subdir
         src_files = {f.name for f in src_sub.glob("*.tf")} if src_sub.is_dir() else set()
+        if only_files is not None:
+            src_files &= only_files
 
         if src_files:
             if not dry_run:
                 dst_sub.mkdir(parents=True, exist_ok=True)
             for fname in sorted(src_files):
                 dst_path = dst_sub / fname
+                if current_only and not dst_path.is_file():
+                    continue
+                wrapper = dst_dir / (subdir.replace("-", "_") + ".tf")
+                if only_files is not None and not wrapper.is_file():
+                    print(f"    WARNING: {wrapper.name} does not exist in {dst_dir} — {subdir}/{fname} "
+                          f"is written but not wired into the root module yet. Run a full sync to add it.")
+                text = (src_sub / fname).read_text(encoding="utf-8")
+                if subdir == "l2m-projects" and dst_path.is_file():
+                    text = _keep_l2m_id_wiring(dst_path.read_text(encoding="utf-8"), text)
+                if _unchanged_ignoring_order(dst_path, text):
+                    continue
+                if dst_path.is_file():
+                    text = preserve_set_order(dst_path.read_text(encoding="utf-8"), text)
                 written.append(str(dst_path))
                 if not dry_run:
-                    shutil.copyfile(src_sub / fname, dst_path)
+                    dst_path.write_text(text, encoding="utf-8")
 
-        if dst_sub.is_dir():
+        if dst_sub.is_dir() and only_files is None:
             dst_files = {f.name for f in dst_sub.glob("*.tf")}
             for fname in sorted(dst_files - src_files):
                 dst_path = dst_sub / fname
@@ -729,11 +964,12 @@ def _hcl_str(s: str) -> str:
 # ---------------------------------------------------------------------------
 
 def _format_servicenow_project_configs_block(project_configs: Dict[str, Any],
-                                              block_name: str = "project_configs") -> str:
+                                              block_name: str = "project_configs",
+                                              existing: Optional[List[str]] = None) -> str:
     lines = [f"  {block_name} = {{"]
-    # The API doesn't guarantee stable ordering across fetches — sort alphabetically
-    # (case-insensitively) so re-running a sync doesn't reorder-churn the whole block.
-    for proj_name, pc in sorted(project_configs.items(), key=lambda kv: kv[0].lower()):
+    # The API doesn't guarantee stable ordering across fetches — keep the order already
+    # in the file (new projects last, alphabetically) so a sync never reorder-churns.
+    for proj_name, pc in order_like(list(project_configs.items()), lambda kv: kv[0], existing or []):
         lines.append(f'    {_hcl_str(proj_name)} = {{')
         lines.append(f'      enable_ticket_creation                    = {str(pc["enable_ticket_creation"]).lower()}')
         lines.append(f'      enable_ticket_update                      = {str(pc["enable_ticket_update"]).lower()}')
@@ -741,6 +977,7 @@ def _format_servicenow_project_configs_block(project_configs: Dict[str, Any],
         lines.append(f'      enable_incident_resolve_update            = {str(pc["enable_incident_resolve_update"]).lower()}')
         lines.append(f'      enable_incident_field_sync                = {str(pc.get("enable_incident_field_sync", False)).lower()}')
         lines.append(f'      enable_metric_value_update                = {str(pc.get("enable_metric_value_update", False)).lower()}')
+        lines.append(f'      enable_ticket_state_sync                  = {str(pc.get("enable_ticket_state_sync", False)).lower()}')
         lines.append(f'      configuration_item                        = {_hcl_str(pc.get("configuration_item", ""))}')
         lines.append('    }')
     lines.append('  }')
@@ -756,10 +993,11 @@ def _load_bic_project_names(path: Path) -> set:
     return set(data.get("log_projects", [])) | set(data.get("l2m_projects", []))
 
 
-def _format_servicenow_table_mapping_block(table_mapping: Dict[str, str]) -> str:
+def _format_servicenow_table_mapping_block(table_mapping: Dict[str, str],
+                                           existing: Optional[List[str]] = None) -> str:
     lines = ["  table_mapping = {"]
-    # Same random-order-from-API risk as project_configs — sort for a stable diff.
-    for project, table in sorted(table_mapping.items(), key=lambda kv: kv[0].lower()):
+    # Same random-order-from-API risk as project_configs — keep the file's order.
+    for project, table in order_like(list(table_mapping.items()), lambda kv: kv[0], existing or []):
         lines.append(f'    {_hcl_str(project)} = {_hcl_str(table)}')
     lines.append("  }")
     return "\n".join(lines)
@@ -776,6 +1014,12 @@ def _format_servicenow_resolution_code_rules_block(rules: List[Dict[str, Any]]) 
     return "\n".join(lines)
 
 
+# A top-level `"<project>" = ...` entry inside project_configs / table_mapping.
+_SN_PROJECT_KEY_RE = r'^    "([^"]+)"\s*='
+# A slack project_configs entry, keyed by (project_name, channel).
+_SLACK_ENTRY_KEY_RE = r'project_name\s*=\s*"([^"]+)"\s*\n\s*channel\s*=\s*"([^"]+)"'
+
+
 def sync_servicenow_block(body: str, config: Dict[str, Any],
                            bic_names: Optional[set] = None) -> str:
     body = sync_flat_field(body, "account", _hcl_str(config["account"]))
@@ -788,6 +1032,9 @@ def sync_servicenow_block(body: str, config: Dict[str, Any],
         body = sync_flat_field(body, "content_option", json.dumps(config["content_option"]))
     if config.get("service_now_field"):
         body = sync_flat_field(body, "service_now_field", _hcl_str(config["service_now_field"]))
+    if config.get("service_now_llm_recommendation_field"):
+        body = sync_flat_field(body, "service_now_llm_recommendation_field",
+                                _hcl_str(config["service_now_llm_recommendation_field"]))
     if config.get("content_source"):
         body = sync_flat_field(body, "content_source", _hcl_str(config["content_source"]))
     if config.get("trigger_window_in_mills"):
@@ -814,17 +1061,26 @@ def sync_servicenow_block(body: str, config: Dict[str, Any],
             # project_configs here is split across project_configs_bic /
             # project_configs_regular locals and merged back into project_configs —
             # sync each half separately and leave the merge(...) line alone.
-            bic_configs = {k: v for k, v in config["project_configs"].items() if k in bic_names}
-            regular_configs = {k: v for k, v in config["project_configs"].items() if k not in bic_names}
-            bic_block = _format_servicenow_project_configs_block(bic_configs, "project_configs_bic")
-            regular_block = _format_servicenow_project_configs_block(regular_configs, "project_configs_regular")
+            # A project already in one half stays there (the halves are merged, so
+            # moving it would be churn); the BIC list only places new projects.
+            existing_bic = existing_entry_order(body, "project_configs_bic", _SN_PROJECT_KEY_RE)
+            existing_regular = existing_entry_order(body, "project_configs_regular", _SN_PROJECT_KEY_RE)
+            in_bic = lambda k: k in existing_bic or (k not in existing_regular and k in bic_names)
+            bic_configs = {k: v for k, v in config["project_configs"].items() if in_bic(k)}
+            regular_configs = {k: v for k, v in config["project_configs"].items() if not in_bic(k)}
+            bic_block = _format_servicenow_project_configs_block(
+                bic_configs, "project_configs_bic", existing_bic)
+            regular_block = _format_servicenow_project_configs_block(
+                regular_configs, "project_configs_regular", existing_regular)
             body, _ = replace_block_in_text(body, "project_configs_bic", bic_block)
             body, _ = replace_block_in_text(body, "project_configs_regular", regular_block)
         else:
-            block = _format_servicenow_project_configs_block(config["project_configs"])
+            block = _format_servicenow_project_configs_block(
+                config["project_configs"], existing=existing_entry_order(body, "project_configs", _SN_PROJECT_KEY_RE))
             body, _ = replace_block_in_text(body, "project_configs", block)
     if config.get("table_mapping"):
-        block = _format_servicenow_table_mapping_block(config["table_mapping"])
+        block = _format_servicenow_table_mapping_block(
+            config["table_mapping"], existing_entry_order(body, "table_mapping", _SN_PROJECT_KEY_RE))
         body, _ = replace_block_in_text(body, "table_mapping", block)
     if config.get("resolution_code_rules"):
         block = _format_servicenow_resolution_code_rules_block(config["resolution_code_rules"])
@@ -833,7 +1089,7 @@ def sync_servicenow_block(body: str, config: Dict[str, Any],
 
 
 def sync_servicenow_target(alias: str, entry: Dict[str, Any], host_override: Optional[str],
-                            dry_run: bool, no_ssl_verify: bool) -> bool:
+                            dry_run: bool, no_ssl_verify: bool, current_only: bool = False) -> bool:
     host_name = host_override or entry.get("default_host")
     host_cfg = (entry.get("hosts") or {}).get(host_name)
     if host_cfg is None:
@@ -873,10 +1129,20 @@ def sync_servicenow_target(alias: str, entry: Dict[str, Any], host_override: Opt
     file_path = output_path(entry) / entry["file"]
     text = file_path.read_text(encoding="utf-8")
     start, end = get_block_span(text, entry["block"])
+    if current_only:
+        body = text[start:end]
+        known = set()
+        for block_name in ("project_configs", "project_configs_bic", "project_configs_regular"):
+            known.update(existing_entry_order(body, block_name, _SN_PROJECT_KEY_RE))
+        if config.get("project_configs"):
+            config["project_configs"] = {k: v for k, v in config["project_configs"].items() if k in known}
+        if config.get("table_mapping"):
+            mapped = set(existing_entry_order(body, "table_mapping", _SN_PROJECT_KEY_RE))
+            config["table_mapping"] = {k: v for k, v in config["table_mapping"].items() if k in mapped}
     new_body = sync_servicenow_block(text[start:end], config, bic_names=bic_names)
     new_text = text[:start] + new_body + text[end:]
 
-    changed = new_text != text
+    changed = not same_ignoring_order(text, new_text)
     if changed and not dry_run:
         file_path.write_text(new_text, encoding="utf-8")
     print(f"    {file_path}: {'would change' if (changed and dry_run) else ('changed' if changed else 'no changes')}")
@@ -911,6 +1177,57 @@ def _format_slack_project_configs_block(project_configs: List[Dict[str, Any]],
     return "\n".join(lines)
 
 
+def _slack_entry_key(pc: Dict[str, Any]) -> Tuple[str, str]:
+    return (pc.get("project_name", ""), pc.get("channel", ""))
+
+
+def _existing_slack_entries(body: str, block_name: str) -> List[Tuple[str, str, str]]:
+    """(project_name, channel, keyword) of each entry in an existing slack project_configs
+    list, in file order, with values as written in HCL (escaped)."""
+    m = re.search(r'^  ' + re.escape(block_name) + r'[ \t]*=[ \t]*\[', body, re.MULTILINE)
+    if not m:
+        return []
+    block = body[m.end() - 1:find_block_end(body, m.end() - 1)]
+    starts = [s.start() for s in re.finditer(r'\bproject_name\s*=', block)] + [len(block)]
+    entries = []
+    for s, e in zip(starts, starts[1:]):
+        chunk = block[s:e]
+        fields = []
+        for f in ("project_name", "channel", "keyword"):
+            fm = re.search(r'\b' + f + r'\s*=\s*"((?:[^"\\]|\\.)*)"', chunk)
+            fields.append(fm.group(1) if fm else "")
+        entries.append(tuple(fields))
+    return entries
+
+
+def _slack_full_key(pc: Dict[str, Any]) -> Tuple[str, str, str]:
+    """(project_name, channel, keyword) HCL-escaped, comparable with _existing_slack_entries."""
+    return (_hcl_str(pc.get("project_name", ""))[1:-1], _hcl_str(pc.get("channel", ""))[1:-1],
+            _hcl_str((pc.get("rule") or {}).get("keyword", ""))[1:-1])
+
+
+def order_slack_like(items: List[Dict[str, Any]], existing: List[Tuple[str, str, str]]) -> List[Dict[str, Any]]:
+    """Like order_like, but (project_name, channel) isn't unique here — the OR-via-duplicate
+    -blocks pattern repeats it with different keywords — so match on the keyword too, each
+    existing entry claimed at most once. An entry whose keyword was edited falls back to the
+    first unclaimed entry with the same project_name+channel; new entries go last."""
+    free = list(range(len(existing)))
+    pos: List[Optional[int]] = [None] * len(items)
+    for width in (3, 2):
+        for i, pc in enumerate(items):
+            if pos[i] is not None:
+                continue
+            k = _slack_full_key(pc)[:width]
+            j = next((j for j in free if existing[j][:width] == k), None)
+            if j is not None:
+                pos[i] = j
+                free.remove(j)
+    n = len(existing)
+    order = sorted(range(len(items)),
+                   key=lambda i: (pos[i] if pos[i] is not None else n, str(_slack_entry_key(items[i])).lower(), i))
+    return [items[i] for i in order]
+
+
 def sync_slack_block(body: str, config: Dict[str, Any]) -> str:
     if "webhook" in config:
         body = sync_flat_field(body, "webhook", _hcl_str(config.get("webhook", "")))
@@ -931,22 +1248,37 @@ def sync_slack_block(body: str, config: Dict[str, Any]) -> str:
             # project_configs_duplicated list (concatenated back into the integration's
             # project_configs). Live entries already listed there stay there; everything
             # else goes to project_configs.
-            dup_text = body[dup.start():find_block_end(body, dup.end() - 1)]
-            dup_keys = set(re.findall(r'project_name\s*=\s*"([^"]+)"\s*\n\s*channel\s*=\s*"([^"]+)"', dup_text))
-            is_dup = lambda pc: (pc.get("project_name", ""), pc.get("channel", "")) in dup_keys
-            regular = [pc for pc in config["project_configs"] if not is_dup(pc)]
-            duplicated = [pc for pc in config["project_configs"] if is_dup(pc)]
+            # The same project_name+channel can sit in both lists (a project's own routes to
+            # the aiops channel plus its aiops copy), so match on the keyword too; only an
+            # entry with no exact match anywhere falls back to project_name+channel.
+            existing_regular = _existing_slack_entries(body, "project_configs")
+            existing_dup = _existing_slack_entries(body, "project_configs_duplicated")
+            unclaimed_dup = list(existing_dup)
+            regular, duplicated = [], []
+            for pc in config["project_configs"]:
+                k = _slack_full_key(pc)
+                if k in unclaimed_dup:
+                    unclaimed_dup.remove(k)
+                    duplicated.append(pc)
+                elif k not in existing_regular and any(e[:2] == k[:2] for e in existing_dup) \
+                        and not any(e[:2] == k[:2] for e in existing_regular):
+                    duplicated.append(pc)
+                else:
+                    regular.append(pc)
+            regular = order_slack_like(regular, existing_regular)
+            duplicated = order_slack_like(duplicated, existing_dup)
             body, _ = replace_block_in_text(body, "project_configs", _format_slack_project_configs_block(regular))
             body, _ = replace_block_in_text(body, "project_configs_duplicated",
                                             _format_slack_project_configs_block(duplicated, "project_configs_duplicated"))
         else:
-            block = _format_slack_project_configs_block(config["project_configs"])
+            ordered = order_slack_like(config["project_configs"], _existing_slack_entries(body, "project_configs"))
+            block = _format_slack_project_configs_block(ordered)
             body, _ = replace_block_in_text(body, "project_configs", block)
     return body
 
 
 def sync_slack_target(alias: str, entry: Dict[str, Any], host_override: Optional[str],
-                       dry_run: bool, no_ssl_verify: bool) -> bool:
+                       dry_run: bool, no_ssl_verify: bool, current_only: bool = False) -> bool:
     host_name = host_override or entry.get("default_host")
     host_cfg = (entry.get("hosts") or {}).get(host_name)
     if host_cfg is None:
@@ -979,10 +1311,15 @@ def sync_slack_target(alias: str, entry: Dict[str, Any], host_override: Optional
     file_path = output_path(entry) / entry["file"]
     text = file_path.read_text(encoding="utf-8")
     start, end = get_block_span(text, entry["block"])
+    if current_only and config.get("project_configs"):
+        body = text[start:end]
+        known = set(existing_entry_order(body, "project_configs", _SLACK_ENTRY_KEY_RE))
+        known.update(existing_entry_order(body, "project_configs_duplicated", _SLACK_ENTRY_KEY_RE))
+        config["project_configs"] = [pc for pc in config["project_configs"] if _slack_entry_key(pc) in known]
     new_body = sync_slack_block(text[start:end], config)
     new_text = text[:start] + new_body + text[end:]
 
-    changed = new_text != text
+    changed = not same_ignoring_order(text, new_text)
     if changed and not dry_run:
         file_path.write_text(new_text, encoding="utf-8")
     print(f"    {file_path}: {'would change' if (changed and dry_run) else ('changed' if changed else 'no changes')}")
@@ -1009,36 +1346,57 @@ def cmd_list(registry: Dict[str, Any]) -> None:
             print(f"  {pair['name']:<28} {pair['from']} -> {pair['to']}")
 
 
+def _scope_label(current_only: bool, system_settings_only: bool, projects: Optional[List[str]]) -> str:
+    label = " (current-only)" if current_only else ""
+    if system_settings_only:
+        label += " (system-settings-only)"
+    if projects:
+        label += f" (project: {', '.join(projects)})"
+    return label
+
+
 def cmd_sync_one(registry: Dict[str, Any], alias: str, host_override: Optional[str],
-                  dry_run: bool, prune: bool, no_ssl_verify: bool) -> bool:
+                  dry_run: bool, prune: bool, no_ssl_verify: bool, current_only: bool = False,
+                  system_settings_only: bool = False, projects: Optional[List[str]] = None) -> bool:
     kind, entry = find_alias(registry, alias)
     if entry is None:
         print(f"ERROR: unknown alias {alias!r}. Run `list` to see available aliases.", file=sys.stderr)
         sys.exit(1)
+    if (system_settings_only or projects) and kind != "systems":
+        print(f"ERROR: --system-settings-only/--project only apply to `systems` aliases; "
+              f"{alias!r} is a {kind} alias.", file=sys.stderr)
+        sys.exit(1)
 
-    print(f"=== sync-{alias} [{kind}]{' (dry-run)' if dry_run else ''} ===")
+    print(f"=== sync-{alias} [{kind}]{' (dry-run)' if dry_run else ''}"
+          f"{_scope_label(current_only, system_settings_only, projects)} ===")
     try:
         if kind == "systems":
-            sync_system_target(alias, entry, dry_run=dry_run, prune=prune, no_ssl_verify=no_ssl_verify)
+            sync_system_target(alias, entry, dry_run=dry_run, prune=prune, no_ssl_verify=no_ssl_verify,
+                               current_only=current_only, system_settings_only=system_settings_only,
+                               projects=projects)
         elif kind == "servicenow":
-            sync_servicenow_target(alias, entry, host_override, dry_run, no_ssl_verify)
+            sync_servicenow_target(alias, entry, host_override, dry_run, no_ssl_verify, current_only)
         elif kind == "slack":
-            sync_slack_target(alias, entry, host_override, dry_run, no_ssl_verify)
+            sync_slack_target(alias, entry, host_override, dry_run, no_ssl_verify, current_only)
         return True
     except SyncError as e:
         print(f"  FAILED: {e}", file=sys.stderr)
         return False
 
 
-def cmd_sync_all(registry: Dict[str, Any], dry_run: bool, prune: bool, no_ssl_verify: bool) -> None:
+def cmd_sync_all(registry: Dict[str, Any], dry_run: bool, prune: bool, no_ssl_verify: bool,
+                 current_only: bool = False, system_settings_only: bool = False) -> None:
     aliases = []
-    for kind in ("systems", "servicenow", "slack"):
+    # system_settings.tf only exists in `systems` folders
+    kinds = ("systems",) if system_settings_only else ("systems", "servicenow", "slack")
+    for kind in kinds:
         aliases += sorted((registry.get(kind) or {}).keys())
 
     results = {}
     for alias in aliases:
         ok = cmd_sync_one(registry, alias, host_override=None, dry_run=dry_run,
-                           prune=prune, no_ssl_verify=no_ssl_verify)
+                           prune=prune, no_ssl_verify=no_ssl_verify, current_only=current_only,
+                           system_settings_only=system_settings_only)
         results[alias] = ok
 
     print("\n=== sync-all summary ===")
@@ -1048,7 +1406,9 @@ def cmd_sync_all(registry: Dict[str, Any], dry_run: bool, prune: bool, no_ssl_ve
         sys.exit(1)
 
 
-def cmd_copy(registry: Dict[str, Any], pair_name: str, dry_run: bool, prune: bool) -> None:
+def cmd_copy(registry: Dict[str, Any], pair_name: str, dry_run: bool, prune: bool,
+             current_only: bool = False, system_settings_only: bool = False,
+             projects: Optional[List[str]] = None) -> None:
     pairs = {p["name"]: p for p in (registry.get("copy_pairs") or [])}
     pair = pairs.get(pair_name)
     if pair is None:
@@ -1061,7 +1421,18 @@ def cmd_copy(registry: Dict[str, Any], pair_name: str, dry_run: bool, prune: boo
         print(f"ERROR: copy pair {pair_name!r} references an unknown alias", file=sys.stderr)
         sys.exit(1)
 
-    print(f"=== copy {pair_name}: {pair['from']} -> {pair['to']}{' (dry-run)' if dry_run else ''} ===")
+    print(f"=== copy {pair_name}: {pair['from']} -> {pair['to']}{' (dry-run)' if dry_run else ''}"
+          f"{_scope_label(current_only, system_settings_only, projects)} ===")
+
+    if projects:
+        src = output_path(from_entry)
+        names = {tf_resource_name(n) + ".tf" for n in projects}
+        found = {f.name for sub in PROJECT_SUBDIRS for f in (src / sub).glob("*.tf") if f.name in names}
+        missing = [n for n in projects if tf_resource_name(n) + ".tf" not in found]
+        if missing:
+            print(f"ERROR: no project file in {src} for: " + ", ".join(repr(n) for n in missing),
+                  file=sys.stderr)
+            sys.exit(1)
 
     customer_remap = None
     from_user, to_user = from_entry.get("username"), to_entry.get("username")
@@ -1071,9 +1442,12 @@ def cmd_copy(registry: Dict[str, Any], pair_name: str, dry_run: bool, prune: boo
 
     written, stale = copy_generated_subset(
         output_path(from_entry), output_path(to_entry), dry_run=dry_run, prune=prune,
-        customer_remap=customer_remap,
+        customer_remap=customer_remap, current_only=current_only,
+        system_settings_only=system_settings_only, only_projects=projects,
     )
     print(f"  {'Would write' if dry_run else 'Wrote'} {len(written)} file(s).")
+    if not dry_run:
+        terraform_fmt([Path(p) for p in written])
     for path in stale:
         print(f"  [STALE] {path}" + ("" if prune else " (use --prune to remove)"))
 
@@ -1094,6 +1468,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dry-run", action="store_true", help="Show what would change without writing files")
     parser.add_argument("--prune", action="store_true",
                          help="Delete stale generated project files that no longer exist upstream (default: warn only)")
+    parser.add_argument("--current-only", action="store_true",
+                         help="Only update files/entries that already exist; don't add new projects "
+                              "(sync-<alias>, sync-all, copy)")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--system-settings-only", action="store_true",
+                       help="Only regenerate system_settings.tf; project files and wrappers are left alone "
+                            "(sync-<alias>, sync-all, copy)")
+    scope.add_argument("--project", action="append", metavar="NAME", dest="projects",
+                       help="Only regenerate this project's file; repeat for more. system_settings.tf, "
+                            "wrappers and other projects are left alone (sync-<alias>, copy)")
     parser.add_argument("--targets", default=None, help="Path to sync_targets.yaml (default: alongside this script)")
     parser.add_argument("--no-ssl-verify", action="store_true")
     return parser
@@ -1109,16 +1493,24 @@ def main() -> None:
         print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(1)
 
+    if args.projects and not (args.command == "copy" or
+                              (args.command.startswith("sync-") and args.command != "sync-all")):
+        print("ERROR: --project only applies to sync-<alias> and copy", file=sys.stderr)
+        sys.exit(1)
+
     if args.command == "list":
         cmd_list(registry)
     elif args.command == "sync-all":
-        cmd_sync_all(registry, dry_run=args.dry_run, prune=args.prune, no_ssl_verify=args.no_ssl_verify)
+        cmd_sync_all(registry, dry_run=args.dry_run, prune=args.prune, no_ssl_verify=args.no_ssl_verify,
+                     current_only=args.current_only, system_settings_only=args.system_settings_only)
     elif args.command == "copy":
         if not args.pair_name:
             print("ERROR: copy requires a pair name, e.g. `copy nbcuat-prod-to-stage`. Run `list` to see pairs.",
                   file=sys.stderr)
             sys.exit(1)
-        cmd_copy(registry, args.pair_name, dry_run=args.dry_run, prune=args.prune)
+        cmd_copy(registry, args.pair_name, dry_run=args.dry_run, prune=args.prune,
+                 current_only=args.current_only, system_settings_only=args.system_settings_only,
+                 projects=args.projects)
     elif args.command.startswith("fetch-l2m-ids-"):
         alias = args.command[len("fetch-l2m-ids-"):]
         kind, entry = find_alias(registry, alias)
@@ -1143,7 +1535,9 @@ def main() -> None:
     elif args.command.startswith("sync-"):
         alias = args.command[len("sync-"):]
         ok = cmd_sync_one(registry, alias, host_override=args.host, dry_run=args.dry_run,
-                           prune=args.prune, no_ssl_verify=args.no_ssl_verify)
+                           prune=args.prune, no_ssl_verify=args.no_ssl_verify,
+                           current_only=args.current_only,
+                           system_settings_only=args.system_settings_only, projects=args.projects)
         if not ok:
             sys.exit(1)
     else:
