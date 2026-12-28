@@ -1,0 +1,89 @@
+# Copilot Studio Agent
+
+Finds agents built in Microsoft Copilot Studio and sends their traces to InsightFinder.
+
+Every minute it:
+
+1. Reads the agent list from Dataverse and passes new or changed agents to AI WatchTower (AW).
+2. Finds traces that got new spans in Application Insights since the last check.
+3. Waits until a trace is complete and AW has the agent ready.
+4. Converts the trace to OTLP and sends it to TraceServer over gRPC.
+
+It only makes outgoing calls. Run one instance per Power Platform environment. Two instances would send every trace twice.
+
+## Requirements
+
+- Python 3.12
+- The environment's Copilot Studio data export to Application Insights is on
+- An Entra app with a client secret, read access to the Dataverse `bot` table, and Monitoring Reader on the Application Insights resource
+- An InsightFinder user name and license key
+
+## Run
+
+Copy `config.example.yaml` to `config.yaml` and fill it in. Keep secrets in environment variables:
+
+| Variable | Value |
+|---|---|
+| `COPILOT_CLIENT_SECRET` | Client secret of the Entra app |
+| `IF_LICENSE_KEY` | InsightFinder license key, not needed for a dry run |
+| `COPILOT_STUDIO_AGENT_CONFIG` | Path of the config file, optional |
+
+```bash
+pip install -r requirements.txt
+python -m copilot_studio_agent --config config.yaml --once
+```
+
+Leave out `--once` to keep it running.
+
+`dryRun: true` is the default. It prints the agents and the converted traces, sends nothing and saves nothing. The output contains the users' questions and the answers.
+
+## What is sent
+
+One trace per question, with the original trace ID, span IDs and times.
+
+| Attribute | Source |
+|---|---|
+| `service.name` (resource) | Agent name |
+| `chat.prompt`, `chat.response` | Question and answer, on the main span only |
+| `x-session-id` | `gen_ai.conversation.id` of the main span |
+| `chat.username` | `user.id` |
+| `iftracer.span.kind` | `agent` or `tool` |
+| `agent.display_name` | `gen_ai.agent.name` |
+| `tool.name`, `tool.args`, `tool.result`, `tool.is_error` | Tool call spans |
+| `gen_ai.request.model` | Same name |
+| `error` | `true` when the span failed |
+
+- User names, emails and IP address attributes are not sent. Questions, answers and tool results are sent as they are.
+- When one agent calls another, the whole trace goes to the agent that got the user's question.
+- Greetings, and agents created inside a workflow, are skipped.
+
+## How duplicates are avoided
+
+- The last check is saved as an arrival time. Each check reads two minutes further back.
+- Span IDs are saved after a successful send and kept for one day.
+- A trace is sent when it has its first span and nothing new arrived for one minute. Without its first span it is sent after 15 minutes.
+- Traces of an agent that is not ready are kept by ID and read again later, for up to 7 days.
+
+The state is one SQLite file (`collector.stateFile`), so it must be on a persistent disk. The container runs as user 10001, which needs write access to it.
+
+## Fixed targets
+
+`insightfinder.staticTargets` sends the traces of an agent straight to a given project and system, without the AW agent API. Use it to test with an agent created by hand in AW.
+
+## Deploy
+
+The Helm chart is `copilot-studio-agent` in the `insightfinder/charts` repo. It runs one replica, keeps the state on a persistent volume, and reads both secrets from an existing Kubernetes Secret with the keys `clientSecret` and `licenseKey`.
+
+Create the Secret before the release, otherwise the pod cannot start.
+
+## Good to know
+
+- TraceServer answers OK even when it later rejects the license key or the project. Check the result in InsightFinder.
+- After a restart the agent continues from the saved state. `collector.startTime` is only used when there is no saved state.
+
+## Test
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
