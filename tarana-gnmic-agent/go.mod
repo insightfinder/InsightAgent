@@ -11,6 +11,7 @@ require (
 
 require (
 	// CVE-2026-25681, CVE-2026-33814, CVE-2026-46600, CVE-2026-78661, CVE-2026-78669: vulnerable version was v0.38.0; v0.62.0 chosen as the highest fixed version across all five CVEs.
-	golang.org/x/net v0.62.0 // indirect
-	golang.org/x/sys v0.49.0 // indirect
+	// CVE-2026-97044 (HIGH): upgrading to v0.64.0 for security fix
+	golang.org/x/net v0.64.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
 )
