@@ -29,7 +29,9 @@ CREATE TABLE IF NOT EXISTS pending (
     has_root INTEGER NOT NULL,
     environment_id TEXT NOT NULL,
     bot_id TEXT NOT NULL,
-    agent_name TEXT NOT NULL
+    agent_name TEXT NOT NULL,
+    channel TEXT NOT NULL DEFAULT '',
+    conversation_id TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS agents (
     bot_id TEXT PRIMARY KEY,
@@ -38,6 +40,8 @@ CREATE TABLE IF NOT EXISTS agents (
     system TEXT NOT NULL
 );
 """
+
+ADDED_COLUMNS = ("channel", "conversation_id")
 
 
 @dataclass(frozen=True)
@@ -62,6 +66,14 @@ class State:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(path)
         self._db.executescript(SCHEMA)
+        present = {row[1] for row in self._db.execute("PRAGMA table_info(pending)")}
+        with self._db:
+            for column in ADDED_COLUMNS:
+                if column not in present:
+                    self._db.execute(
+                        f"ALTER TABLE pending ADD COLUMN {column}"
+                        " TEXT NOT NULL DEFAULT ''"
+                    )
 
     def close(self) -> None:
         self._db.close()
@@ -82,12 +94,14 @@ class State:
                 added += 1
                 self._db.execute(
                     """
-                    INSERT INTO pending VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO pending VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (trace_id) DO UPDATE SET
                         started = excluded.started, newest = excluded.newest,
                         span_ids = excluded.span_ids, has_root = excluded.has_root,
                         environment_id = excluded.environment_id,
-                        bot_id = excluded.bot_id, agent_name = excluded.agent_name
+                        bot_id = excluded.bot_id, agent_name = excluded.agent_name,
+                        channel = excluded.channel,
+                        conversation_id = excluded.conversation_id
                     """,
                     (
                         trace.trace_id,
@@ -99,6 +113,8 @@ class State:
                         trace.environment_id,
                         trace.bot_id,
                         trace.agent_name,
+                        trace.channel,
+                        trace.conversation_id,
                     ),
                 )
             self._write_cursor(cursor)
@@ -119,7 +135,8 @@ class State:
     def pending(self) -> list[PendingTrace]:
         rows = self._db.execute(
             "SELECT trace_id, first_seen, started, newest, span_ids, has_root,"
-            " environment_id, bot_id, agent_name FROM pending ORDER BY started"
+            " environment_id, bot_id, agent_name, channel, conversation_id"
+            " FROM pending ORDER BY started"
         )
         return [
             PendingTrace(
@@ -133,6 +150,8 @@ class State:
                     environment_id=row[6],
                     bot_id=row[7],
                     agent_name=row[8],
+                    channel=row[9],
+                    conversation_id=row[10],
                 ),
             )
             for row in rows

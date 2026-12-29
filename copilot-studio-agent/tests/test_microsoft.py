@@ -93,13 +93,15 @@ def test_partial_result_is_an_error():
 
 def test_changed_traces():
     columns = ("operation_Id", "started", "newest", "span_ids", "has_root",
-               "platform_id", "agent_name")
+               "platform_id", "agent_name", "channel", "conversation_id")
     row = (TRACE, "2026-12-23T07:14:23.295Z", "2026-12-23T07:15:37.5645657Z",
-           json.dumps([ROOT]), 1, f"{ENV}_{BOT}", "helpdesk")
+           json.dumps([ROOT]), 1, f"{ENV}_{BOT}", "helpdesk",
+           "Autonomous", "session-1")
     microsoft, _ = client(TOKEN, table(columns, row, ("bad-id",) + row[1:]))
     [trace] = microsoft.changed_traces(START)
     assert trace.span_ids == {ROOT} and trace.has_root
     assert (trace.environment_id, trace.bot_id) == (ENV, BOT)
+    assert (trace.channel, trace.conversation_id) == ("Autonomous", "session-1")
     assert trace.started == START and trace.newest > START + timedelta(seconds=70)
 
 

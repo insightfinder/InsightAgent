@@ -41,6 +41,8 @@ collector:
   rootWaitSeconds: 900
   # Drop a trace that could not be sent for this long.
   maxHoldHours: 168
+  # true: also find workflows and send each run as one trace. See README.md.
+  workflows: false
   # Only used when there is no saved state. Empty: start from now.
   startTime: ""
   stateFile: /data/state.db

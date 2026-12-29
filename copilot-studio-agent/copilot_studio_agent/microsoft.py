@@ -5,7 +5,8 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator, Mapping
+from urllib.parse import quote, urlencode
 
 import requests
 
@@ -14,6 +15,12 @@ from .http import HttpError, request_json
 
 LOGIN_URL = "https://login.microsoftonline.com"
 APP_INSIGHTS_URL = "https://api.applicationinsights.io"
+FLOW_URL = "https://api.flow.microsoft.com"
+FLOW_RESOURCE = "https://service.flow.microsoft.com/"
+FLOW_API_VERSION = "2016-11-01"
+WORKFLOW_COLUMNS = "workflowid,name,createdon,_createdby_value,clientdata"
+WORKFLOW_FILTER = "category eq 5 and modernflowtype eq 1"
+AGENT_NODE_API = "shared_agentnode"
 AGENT_COLUMNS = "botid,name,createdon,publishedon,_createdby_value,agentsoftdeletedon"
 FORMATTED = "OData.Community.Display.V1.FormattedValue"
 TOKEN_MARGIN_SECONDS = 300
@@ -35,15 +42,22 @@ dependencies
 | extend root = isempty(operation_ParentId) or operation_ParentId == operation_Id
 | extend platform_id = tostring(customDimensions["microsoft.a365.agent.platform.id"])
 | extend agent_name = tostring(customDimensions["gen_ai.agent.name"])
+| extend channel = tostring(customDimensions["microsoft.channel.name"])
+| extend conversation_id = tostring(customDimensions["gen_ai.conversation.id"])
 | summarize started = min(timestamp), newest = max(ingested),
     span_ids = make_set(id, 100000), has_root = max(toint(root)),
-    (first_seen, first_platform_id, first_agent_name) = arg_min(timestamp, platform_id, agent_name),
+    (first_seen, first_platform_id, first_agent_name, first_channel, first_conversation_id)
+        = arg_min(timestamp, platform_id, agent_name, channel, conversation_id),
     root_platform_id = take_anyif(platform_id, root),
-    root_agent_name = take_anyif(agent_name, root)
+    root_agent_name = take_anyif(agent_name, root),
+    root_channel = take_anyif(channel, root),
+    root_conversation_id = take_anyif(conversation_id, root)
     by operation_Id
 | project operation_Id, started, newest, span_ids, has_root,
     platform_id = iff(has_root == 1, root_platform_id, first_platform_id),
-    agent_name = iff(has_root == 1, root_agent_name, first_agent_name)
+    agent_name = iff(has_root == 1, root_agent_name, first_agent_name),
+    channel = iff(has_root == 1, root_channel, first_channel),
+    conversation_id = iff(has_root == 1, root_conversation_id, first_conversation_id)
 """
 
 SPANS_QUERY = """\
@@ -81,6 +95,30 @@ class TraceSummary:
     environment_id: str
     bot_id: str
     agent_name: str
+    channel: str = ""
+    conversation_id: str = ""
+
+
+@dataclass(frozen=True)
+class Workflow:
+    agent: Agent
+    nodes: Mapping[str, str]
+
+
+@dataclass(frozen=True)
+class WorkflowNode:
+    name: str
+    conversation_ids: frozenset[str]
+
+
+@dataclass(frozen=True)
+class WorkflowRun:
+    workflow_id: str
+    run_id: str
+    status: str
+    started: datetime
+    ended: datetime | None
+    nodes: tuple[WorkflowNode, ...]
 
 
 @dataclass
@@ -106,6 +144,35 @@ def parse_time(value: str) -> datetime:
 
 def kql_time(value: datetime) -> str:
     return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _agent_nodes(actions: Any) -> dict[str, str]:
+    """Agent nodes by action name, also those inside conditions and loops."""
+    nodes: dict[str, str] = {}
+    for key, action in (actions or {}).items():
+        if not isinstance(action, dict):
+            continue
+        inputs = action.get("inputs")
+        host = inputs.get("host") if isinstance(inputs, dict) else None
+        api = str(host.get("apiId") or "") if isinstance(host, dict) else ""
+        if api.rsplit("/", 1)[-1] == AGENT_NODE_API:
+            nodes[key] = (action.get("metadata") or {}).get("description") or key
+        branches = [action, action.get("else") or {}, action.get("default") or {}]
+        branches += (action.get("cases") or {}).values()
+        for branch in branches:
+            nodes.update(_agent_nodes(branch.get("actions")))
+    return nodes
+
+
+def _conversation_ids(output: Any) -> frozenset[str]:
+    body = output.get("body") if isinstance(output, dict) else None
+    if not isinstance(body, dict):
+        return frozenset()
+    found = [body.get("conversationId")]
+    for activity in body.get("activities") or []:
+        if isinstance(activity, dict):
+            found.append((activity.get("conversation") or {}).get("id"))
+    return frozenset(value for value in found if value)
 
 
 def split_platform_id(value: str) -> tuple[str, str]:
@@ -182,36 +249,93 @@ class MicrosoftClient:
                 self._tokens.forget(resource)
         raise AssertionError("unreachable")
 
-    def list_agents(self) -> list[Agent]:
-        base = self._config.dataverse_url
-        url = f"{base}/api/data/v9.2/bots?$select={AGENT_COLUMNS}"
-        agents = []
+    def _pages(
+        self, resource: str, base: str, url: str | None, next_link: str, **kwargs: Any
+    ) -> Iterator[dict[str, Any]]:
         while url:
             if not url.startswith(f"{base}/"):
-                raise HttpError("Dataverse returned a next page on another host")
-            page = self._call(
-                base,
-                "GET",
-                url,
-                headers={
-                    "Accept": "application/json",
-                    "Prefer": f'odata.include-annotations="{FORMATTED}"',
-                },
+                raise HttpError(f"{base} returned a next page on another host")
+            page = self._call(resource, "GET", url, **kwargs)
+            yield from page["value"]
+            url = page.get(next_link)
+
+    def _dataverse_rows(self, query: str) -> Iterator[dict[str, Any]]:
+        base = self._config.dataverse_url
+        return self._pages(
+            base,
+            base,
+            f"{base}/api/data/v9.2/{query}",
+            "@odata.nextLink",
+            headers={
+                "Accept": "application/json",
+                "Prefer": f'odata.include-annotations="{FORMATTED}"',
+            },
+        )
+
+    def list_agents(self) -> list[Agent]:
+        return [
+            Agent(
+                bot_id=row["botid"].lower(),
+                name=row.get("name") or "",
+                created_by=row.get(f"_createdby_value@{FORMATTED}"),
+                created_time=row.get("createdon"),
+                last_published_time=row.get("publishedon"),
             )
-            for row in page["value"]:
-                if row.get("agentsoftdeletedon"):
-                    continue
-                agents.append(
-                    Agent(
-                        bot_id=row["botid"].lower(),
-                        name=row.get("name") or "",
-                        created_by=row.get(f"_createdby_value@{FORMATTED}"),
-                        created_time=row.get("createdon"),
-                        last_published_time=row.get("publishedon"),
-                    )
-                )
-            url = page.get("@odata.nextLink")
-        return agents
+            for row in self._dataverse_rows(f"bots?$select={AGENT_COLUMNS}")
+            if not row.get("agentsoftdeletedon")
+        ]
+
+    def list_workflows(self) -> list[Workflow]:
+        """Return the workflows that run at least one agent."""
+        workflows = []
+        for row in self._dataverse_rows(
+            f"workflows?$select={WORKFLOW_COLUMNS}&$filter={quote(WORKFLOW_FILTER)}"
+        ):
+            definition = json.loads(row.get("clientdata") or "{}")
+            definition = (definition.get("properties") or {}).get("definition") or {}
+            nodes = _agent_nodes(definition.get("actions"))
+            if not nodes:
+                continue
+            agent = Agent(
+                bot_id=row["workflowid"].lower(),
+                name=row.get("name") or "",
+                created_by=row.get(f"_createdby_value@{FORMATTED}"),
+                created_time=row.get("createdon"),
+            )
+            workflows.append(Workflow(agent, nodes))
+        return workflows
+
+    def _runs_url(self, workflow_id: str, run_id: str = "", **options: str) -> str:
+        query = {"api-version": FLOW_API_VERSION}
+        query.update({f"${key}": value for key, value in options.items()})
+        return (
+            f"{FLOW_URL}/providers/Microsoft.ProcessSimple/environments/"
+            f"{self._config.environment_id}/flows/{workflow_id}/runs"
+            f"{'/' + quote(run_id, safe='') if run_id else ''}?{urlencode(query)}"
+        )
+
+    def list_runs(self, workflow_id: str, since: datetime) -> list[WorkflowRun]:
+        """Return the runs that started after this time, without their nodes."""
+        url = self._runs_url(workflow_id, filter=f"startTime ge {kql_time(since)}")
+        return [
+            _run(workflow_id, row, ())
+            for row in self._pages(FLOW_RESOURCE, FLOW_URL, url, "nextLink")
+        ]
+
+    def read_run(self, workflow: Workflow, run_id: str) -> WorkflowRun:
+        """Return one run with the conversation IDs of its agent nodes."""
+        workflow_id = workflow.agent.bot_id
+        url = self._runs_url(workflow_id, run_id, expand="properties/actions")
+        row = self._call(FLOW_RESOURCE, "GET", url)
+        nodes = []
+        for key, action in (row["properties"].get("actions") or {}).items():
+            link = (action.get("outputsLink") or {}).get("uri")
+            if key not in workflow.nodes or not link:
+                continue
+            found = _conversation_ids(request_json(self._session, "GET", link))
+            if found:
+                nodes.append(WorkflowNode(workflow.nodes[key], found))
+        return _run(workflow_id, row, tuple(nodes))
 
     def _query(self, query: str) -> list[dict[str, Any]]:
         body = self._call(
@@ -254,6 +378,8 @@ class MicrosoftClient:
                     environment_id=environment_id,
                     bot_id=bot_id,
                     agent_name=row["agent_name"] or "",
+                    channel=row["channel"] or "",
+                    conversation_id=row["conversation_id"] or "",
                 )
             )
         return traces
@@ -284,6 +410,21 @@ class MicrosoftClient:
             trace_id: sorted(spans.values(), key=lambda s: (s.start, not s.is_root))
             for trace_id, spans in traces.items()
         }
+
+
+def _run(
+    workflow_id: str, row: dict[str, Any], nodes: tuple[WorkflowNode, ...]
+) -> WorkflowRun:
+    properties = row["properties"]
+    ended = properties.get("endTime")
+    return WorkflowRun(
+        workflow_id=workflow_id,
+        run_id=row["name"],
+        status=properties.get("status") or "",
+        started=parse_time(properties["startTime"]),
+        ended=parse_time(ended) if ended else None,
+        nodes=nodes,
+    )
 
 
 def _span(row: dict[str, Any], content: dict[str, Any]) -> Span:

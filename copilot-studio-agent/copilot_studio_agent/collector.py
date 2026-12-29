@@ -14,14 +14,24 @@ from .aw import AgentApi
 from .config import Config, Target
 from .exporter import ExportError
 from .http import HttpError
-from .microsoft import Agent, MicrosoftClient, Span
+from .microsoft import Agent, MicrosoftClient, Span, Workflow, WorkflowRun
 from .state import PendingTrace, State
-from .transform import build_request, describe, span_count
+from .transform import (
+    build_request,
+    build_run_request,
+    describe,
+    run_ids,
+    span_count,
+)
 
 log = logging.getLogger(__name__)
 
 FETCH_BATCH = 25
 REJECTED_AGENT_STATUS = frozenset({400, 409, 422})
+NO_ACCESS_STATUS = frozenset({403, 404})
+INLINE_AGENT_CHANNEL = "Workflow Agents"
+WORKFLOW_CHANNELS = frozenset({INLINE_AGENT_CHANNEL, "Autonomous"})
+RUN_LOOKBACK = timedelta(days=1)
 DRY_RUN_TARGET = Target(project="<returned by AW>", system="<returned by AW>")
 
 
@@ -54,17 +64,20 @@ class Collector:
         self._state = state
         self._now = now
         self._agents: dict[str, Agent] = {}
+        self._workflows: dict[str, Workflow] | None = None
+        self._finished_runs: dict[tuple[str, str], WorkflowRun] = {}
+        self._no_access: set[str] = set()
         if state.cursor() is None:
             state.set_cursor(config.collector.start_time or now())
 
     def run_once(self) -> bool:
         """Run one cycle. The steps are independent, so one failure does not stop the rest."""
         healthy = True
-        for name, step in (
-            ("read agents", self.sync_agents),
-            ("read traces", self.find_traces),
-            ("send traces", self.send_traces),
-        ):
+        steps = [("read agents", self.sync_agents)]
+        if self._config.collector.workflows:
+            steps.append(("read workflows", self.sync_workflows))
+        steps += [("read traces", self.find_traces), ("send traces", self.send_traces)]
+        for name, step in steps:
             try:
                 step()
             except Exception as error:
@@ -81,6 +94,22 @@ class Collector:
         if found:
             log.info("found %d agent(s) not seen since start", len(found))
         previous, self._agents = self._agents, agents
+        self._register_all(agents, previous)
+
+    def sync_workflows(self) -> None:
+        workflows = {w.agent.bot_id: w for w in self._microsoft.list_workflows()}
+        previous, self._workflows = self._workflows or {}, workflows
+        found = workflows.keys() - previous.keys()
+        if found:
+            log.info("found %d workflow(s) not seen since start", len(found))
+        self._register_all(
+            {key: workflow.agent for key, workflow in workflows.items()},
+            {key: workflow.agent for key, workflow in previous.items()},
+        )
+
+    def _register_all(
+        self, agents: dict[str, Agent], previous: dict[str, Agent]
+    ) -> None:
         for agent in agents.values():
             if agent.bot_id in self._config.insightfinder.static_targets:
                 continue
@@ -122,7 +151,8 @@ class Collector:
         if static:
             return static
         if self._config.dry_run:
-            return DRY_RUN_TARGET if bot_id in self._agents else None
+            known_ids = self._agents.keys() | (self._workflows or {}).keys()
+            return DRY_RUN_TARGET if bot_id in known_ids else None
         known = self._state.agent(bot_id)
         return known.target if known else None
 
@@ -137,7 +167,11 @@ class Collector:
         if summary.environment_id != self._config.microsoft.environment_id:
             return "it is from another environment"
         if not summary.agent_name:
-            return "its agent was created inside a workflow"
+            return (
+                "no workflow run was found for it"
+                if self._config.collector.workflows
+                else "its agent was created inside a workflow"
+            )
         return None
 
     def _is_complete(self, trace: PendingTrace, now: datetime) -> bool:
@@ -153,7 +187,13 @@ class Collector:
         now = self._now()
         due: list[tuple[PendingTrace, Target]] = []
         waiting = 0
-        for trace in self._state.pending():
+        pending = self._state.pending()
+        held: set[str] = set()
+        if self._config.collector.workflows:
+            held = self._send_runs(pending, now)
+        for trace in pending:
+            if trace.summary.trace_id in held:
+                continue
             if not self._is_complete(trace, now):
                 continue
             trace_id = trace.summary.trace_id
@@ -187,6 +227,155 @@ class Collector:
                     log.error("cannot send trace %s, will retry: %s", trace_id, error)
                 except Exception:
                     log.exception("cannot convert trace %s, will retry", trace_id)
+
+    def _runs(
+        self, candidates: list[PendingTrace]
+    ) -> tuple[list[WorkflowRun], bool]:
+        """Return the runs these traces can belong to, and if every run was read."""
+        if self._workflows is None:
+            return [], False
+        started = [trace.summary.started for trace in candidates]
+        since = min(started) - RUN_LOOKBACK
+        runs: list[WorkflowRun] = []
+        complete = True
+        finished: dict[tuple[str, str], WorkflowRun] = {}
+        for workflow_id, workflow in self._workflows.items():
+            try:
+                for run in self._microsoft.list_runs(workflow_id, since):
+                    if run.started > max(started):
+                        continue
+                    key = (workflow_id, run.run_id)
+                    known = self._finished_runs.get(key)
+                    run = known or self._microsoft.read_run(workflow, run.run_id)
+                    if run.ended:
+                        finished[key] = run
+                    runs.append(run)
+                self._no_access.discard(workflow_id)
+            except HttpError as error:
+                if error.status not in NO_ACCESS_STATUS:
+                    complete = False
+                    log.error("cannot read runs of workflow %s: %s", workflow_id, error)
+                elif workflow_id not in self._no_access:
+                    self._no_access.add(workflow_id)
+                    log.warning("no access to workflow %s: %s", workflow_id, error)
+        self._finished_runs = finished
+        return runs, complete
+
+    def _send_runs(self, pending: list[PendingTrace], now: datetime) -> set[str]:
+        """Send finished workflow runs. Return the traces that others must not touch."""
+        candidates = [
+            trace
+            for trace in pending
+            if trace.summary.channel in WORKFLOW_CHANNELS
+            and trace.summary.environment_id == self._config.microsoft.environment_id
+            and not self._is_expired(trace, now)
+        ]
+        if not candidates:
+            return set()
+        runs, complete = self._runs(candidates)
+        by_conversation = {
+            conversation: (run, node.name)
+            for run in runs
+            for node in run.nodes
+            for conversation in node.conversation_ids
+        }
+        limit = self._config.collector.root_wait_seconds
+        held: set[str] = set()
+        members: dict[tuple[str, str], list[tuple[str, PendingTrace]]] = {}
+        for trace in candidates:
+            summary = trace.summary
+            match = by_conversation.get(summary.conversation_id)
+            if match:
+                run, node = match
+                members.setdefault((run.workflow_id, run.run_id), []).append((node, trace))
+                held.add(summary.trace_id)
+                continue
+            running = any(
+                run.ended is None and run.started <= summary.started for run in runs
+            )
+            inline = summary.channel == INLINE_AGENT_CHANNEL
+            recent = (now - trace.first_seen).total_seconds() < limit
+            if not complete or running or inline and (recent or self._no_access):
+                held.add(summary.trace_id)
+        waiting = len(held) - sum(len(found) for found in members.values())
+        for run in runs:
+            found = members.get((run.workflow_id, run.run_id))
+            if not found:
+                continue
+            target = self._target(run.workflow_id)
+            if target is None or not self._run_is_complete(run, found, now):
+                waiting += len(found)
+                continue
+            try:
+                self._send_run(run, found, target)
+            except ExportError as error:
+                log.error("cannot send workflow run %s, will retry: %s", run.run_id, error)
+            except Exception as error:
+                expected = isinstance(error, HttpError)
+                log.error(
+                    "cannot send workflow run %s, will retry: %s",
+                    run.run_id,
+                    error,
+                    exc_info=not expected,
+                )
+        if waiting:
+            log.info("%d trace(s) wait for their workflow run", waiting)
+        return held
+
+    def _run_is_complete(
+        self, run: WorkflowRun, found: list[tuple[str, PendingTrace]], now: datetime
+    ) -> bool:
+        if run.ended is None:
+            return False
+        if not all(self._is_complete(trace, now) for _, trace in found):
+            return False
+        arrived = {trace.summary.conversation_id for _, trace in found}
+        if all(node.conversation_ids & arrived for node in run.nodes):
+            return True
+        waited = (now - run.ended).total_seconds()
+        return waited >= self._config.collector.root_wait_seconds
+
+    def _send_run(
+        self, run: WorkflowRun, found: list[tuple[str, PendingTrace]], target: Target
+    ) -> None:
+        spans = self._microsoft.fetch_spans(
+            [trace.summary.trace_id for _, trace in found],
+            min(trace.summary.started for _, trace in found),
+        )
+        traces = []
+        for node, trace in found:
+            trace_id = trace.summary.trace_id
+            if not spans.get(trace_id):
+                log.warning("trace %s has no spans to read, trying again later", trace_id)
+                return
+            sent = self._state.sent_spans(trace_id)
+            traces.append((node, spans[trace_id], sent))
+        run_trace_id, first_span_id = run_ids(run)
+        assert self._workflows is not None
+        request = build_run_request(
+            run,
+            self._workflows[run.workflow_id].agent.name,
+            traces,
+            skip_first=first_span_id in self._state.sent_spans(run_trace_id),
+        )
+        count = span_count(request)
+        if count and self._exporter is None:
+            _print("workflow run", {"target": asdict(target), **describe(request)})
+        elif count:
+            self._exporter.export(request, target)
+            log.info(
+                "sent workflow run %s as trace %s, %d agent trace(s), %d span(s)",
+                run.run_id,
+                run_trace_id,
+                len(found),
+                count,
+            )
+        now = self._now()
+        self._state.finish(run_trace_id, {first_span_id}, now)
+        for _, trace in found:
+            trace_id = trace.summary.trace_id
+            done = trace.summary.span_ids | {span.span_id for span in spans[trace_id]}
+            self._state.finish(trace_id, done, now)
 
     def _send(self, trace: PendingTrace, target: Target, spans: list[Span]) -> None:
         trace_id = trace.summary.trace_id

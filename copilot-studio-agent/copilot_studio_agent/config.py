@@ -57,6 +57,7 @@ class CollectorConfig:
     settle_seconds: float
     root_wait_seconds: float
     max_hold_hours: float
+    workflows: bool
     start_time: datetime | None
     state_file: str
 
@@ -190,6 +191,7 @@ def parse_config(raw: Any, env: Mapping[str, str]) -> Config:
         settle_seconds=_number(col, "collector", "settleSeconds", 60, 0),
         root_wait_seconds=_number(col, "collector", "rootWaitSeconds", 900, 0),
         max_hold_hours=_number(col, "collector", "maxHoldHours", 168, 1),
+        workflows=_bool(col, "workflows", False),
         start_time=_start_time(col.get("startTime")),
         state_file=str(col.get("stateFile") or "/data/state.db"),
     )

@@ -55,7 +55,38 @@ One trace per question, with the original trace ID, span IDs and times.
 
 - User names, emails and IP address attributes are not sent. Questions, answers and tool results are sent as they are.
 - When one agent calls another, the whole trace goes to the agent that got the user's question.
-- Greetings, and agents created inside a workflow, are skipped.
+- Greetings are skipped. Agents created inside a workflow are skipped unless `collector.workflows` is on.
+
+## Workflows
+
+Copilot Studio gives every agent in a workflow its own trace ID, and the traces do not name the workflow. With `collector.workflows: true` the collector joins them:
+
+1. It reads the workflows that contain an agent node and passes them to AW like agents, with the workflow ID as `agentId`.
+2. It reads the run history. Each agent node there has a conversation ID, which is also in the trace of that agent. Times are never used to match.
+3. When the run has ended and all its agent traces have arrived, it sends them as one trace.
+
+| Part | Value |
+|---|---|
+| Trace ID | Made from the workflow ID and the run ID, the same on every retry |
+| First span | The workflow, with the start, end and status of the run |
+| Agent spans | Below the workflow span, with their own span IDs, times, questions and answers |
+| Span name of an agent node | Agent name, or the node name when the agent was created inside the workflow |
+| `x-session-id` | Run ID |
+| `microsoft.trace_id` | The original trace ID in Application Insights |
+
+- An existing agent that is called by a workflow is sent only with the workflow, not again under its own name.
+- When a trace is still missing 15 minutes after the end of the run (`rootWaitSeconds`), the rest is sent. A late trace is added to the same trace ID.
+- Only runs that started up to one day before the agent trace are searched.
+- Agent nodes inside a loop are not matched.
+
+The Entra app needs two more permissions:
+
+| Permission | Without it |
+|---|---|
+| Read on the Dataverse `workflow` table (shown as Process) | No workflow is found, and agent traces that may belong to one are held |
+| Write on the same table, organization level. Microsoft gives the run history only to accounts that can edit the workflow | A warning is logged. Existing agents are sent under their own name, agents created inside a workflow are held for up to 7 days |
+
+The collector only reads. A service principal cannot be added as a co-owner of a workflow, so the rights must come from its Dataverse security role, and they cover every workflow in the environment.
 
 ## How duplicates are avoided
 

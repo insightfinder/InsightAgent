@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
@@ -10,7 +12,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
 )
 from opentelemetry.proto.trace.v1 import trace_pb2
 
-from .microsoft import Span
+from .microsoft import Span, WorkflowRun
 
 log = logging.getLogger(__name__)
 
@@ -18,6 +20,7 @@ SCOPE_NAME = "copilot-studio-agent"
 INVOKE_AGENT = "invoke_agent"
 EXECUTE_TOOL = "execute_tool"
 OUTPUT_MESSAGES = "OutputMessages"
+RUN_SUCCEEDED = "Succeeded"
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -112,6 +115,16 @@ def build_request(
     """Convert one complete trace. Spans in skip give context but are not sent."""
     skip = set(skip)
     main = main_span(spans)
+    request, scope = _new_request(service_name)
+    for span in spans:
+        if span.span_id not in skip and span.name != OUTPUT_MESSAGES:
+            _add_span(scope, span, _attributes(span, main))
+    return request
+
+
+def _new_request(
+    service_name: str,
+) -> tuple[ExportTraceServiceRequest, trace_pb2.ScopeSpans]:
     request = ExportTraceServiceRequest()
     resource = request.resource_spans.add()
     attribute = resource.resource.attributes.add()
@@ -119,29 +132,89 @@ def build_request(
     attribute.value.string_value = service_name
     scope = resource.scope_spans.add()
     scope.scope.name = SCOPE_NAME
-    for span in spans:
-        if span.span_id in skip or span.name == OUTPUT_MESSAGES:
-            continue
-        start = _nanoseconds(span.start)
-        attributes = _attributes(span, main)
-        target = scope.spans.add(
-            trace_id=bytes.fromhex(span.trace_id),
-            span_id=bytes.fromhex(span.span_id),
-            parent_span_id=bytes.fromhex(span.parent_id),
-            name=span.name,
-            kind=trace_pb2.Span.SPAN_KIND_INTERNAL,
-            start_time_unix_nano=start,
-            end_time_unix_nano=start + round(span.duration_ms * 1_000_000),
+    return request, scope
+
+
+def _add_span(
+    scope: trace_pb2.ScopeSpans, span: Span, attributes: dict[str, str]
+) -> None:
+    start = _nanoseconds(span.start)
+    target = scope.spans.add(
+        trace_id=bytes.fromhex(span.trace_id),
+        span_id=bytes.fromhex(span.span_id),
+        parent_span_id=bytes.fromhex(span.parent_id),
+        name=span.name,
+        kind=trace_pb2.Span.SPAN_KIND_INTERNAL,
+        start_time_unix_nano=start,
+        end_time_unix_nano=start + round(span.duration_ms * 1_000_000),
+    )
+    target.status.code = (
+        trace_pb2.Status.STATUS_CODE_ERROR
+        if "error" in attributes
+        else trace_pb2.Status.STATUS_CODE_OK
+    )
+    for key, value in attributes.items():
+        entry = target.attributes.add()
+        entry.key = key
+        entry.value.string_value = value
+
+
+def run_ids(run: WorkflowRun) -> tuple[str, str]:
+    """The trace ID and first span ID of a run. The same run always gets the same IDs."""
+    digest = hashlib.sha256(f"{run.workflow_id}/{run.run_id}".encode()).hexdigest()
+    return digest[:32], digest[32:48]
+
+
+def build_run_request(
+    run: WorkflowRun,
+    service_name: str,
+    traces: Iterable[tuple[str, list[Span], set[str]]],
+    skip_first: bool = False,
+) -> ExportTraceServiceRequest:
+    """Join the traces of one workflow run into one trace under a workflow span.
+
+    Each trace comes with its node name and the span IDs that were sent before.
+    """
+    trace_id, first_id = run_ids(run)
+    request, scope = _new_request(service_name)
+    traces = sorted(traces, key=lambda item: item[1][0].start)
+    if not skip_first:
+        user = next((_plain(main_span(t[1]).attributes.get("user.id")) for t in traces), "")
+        attributes = {
+            "x-session-id": run.run_id,
+            "chat.username": user,
+            "iftracer.span.kind": "workflow",
+            "iftracer.entity.name": service_name,
+            "workflow.run.status": run.status,
+            "error": "" if run.status == RUN_SUCCEEDED else "true",
+        }
+        ended = run.ended or run.started
+        first = Span(
+            trace_id=trace_id,
+            span_id=first_id,
+            parent_id="",
+            name=service_name,
+            start=run.started,
+            duration_ms=(ended - run.started).total_seconds() * 1000,
+            success=run.status == RUN_SUCCEEDED,
         )
-        target.status.code = (
-            trace_pb2.Status.STATUS_CODE_ERROR
-            if "error" in attributes
-            else trace_pb2.Status.STATUS_CODE_OK
-        )
-        for key, value in attributes.items():
-            entry = target.attributes.add()
-            entry.key = key
-            entry.value.string_value = value
+        _add_span(scope, first, {key: value for key, value in attributes.items() if value})
+    for node, spans, sent in traces:
+        main = main_span(spans)
+        for span in spans:
+            if span.span_id in sent or span.name == OUTPUT_MESSAGES:
+                continue
+            attributes = _attributes(span, main)
+            attributes["x-session-id"] = run.run_id
+            attributes["microsoft.trace_id"] = span.trace_id
+            name = span.name
+            if span is main:
+                name = attributes.setdefault("agent.display_name", node)
+                attributes["workflow.node.name"] = node
+            moved = replace(
+                span, trace_id=trace_id, parent_id=span.parent_id or first_id, name=name
+            )
+            _add_span(scope, moved, attributes)
     return request
 
 
