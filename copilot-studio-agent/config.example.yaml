@@ -41,6 +41,9 @@ collector:
   rootWaitSeconds: 900
   # Drop a trace that could not be sent for this long.
   maxHoldHours: 168
+  # Wait this long for the chat transcript, to count the tokens of web searches.
+  # Microsoft writes it about 30 minutes after the last message. 0: do not wait.
+  transcriptWaitSeconds: 0
   # true: also find workflows and send each run as one trace. See README.md.
   workflows: false
   # Only used when there is no saved state. Empty: start from now.

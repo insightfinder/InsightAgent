@@ -22,6 +22,7 @@ WORKFLOW_COLUMNS = "workflowid,name,createdon,_createdby_value,clientdata"
 WORKFLOW_FILTER = "category eq 5 and modernflowtype eq 1"
 AGENT_NODE_API = "shared_agentnode"
 AGENT_COLUMNS = "botid,name,createdon,publishedon,_createdby_value,agentsoftdeletedon"
+TRANSCRIPT_BOT = "_bot_conversationtranscriptid_value"
 FORMATTED = "OData.Community.Display.V1.FormattedValue"
 TOKEN_MARGIN_SECONDS = 300
 LOOKBACK = timedelta(days=1)
@@ -97,6 +98,13 @@ class TraceSummary:
     agent_name: str
     channel: str = ""
     conversation_id: str = ""
+
+
+@dataclass(frozen=True)
+class TranscriptRow:
+    transcript_id: str
+    name: str
+    bot_id: str
 
 
 @dataclass(frozen=True)
@@ -284,6 +292,26 @@ class MicrosoftClient:
             for row in self._dataverse_rows(f"bots?$select={AGENT_COLUMNS}")
             if not row.get("agentsoftdeletedon")
         ]
+
+    def list_transcripts(self, since: datetime) -> list[TranscriptRow]:
+        """Return the transcripts written after this time, without their content."""
+        condition = quote(f"createdon ge {kql_time(since)}")
+        return [
+            TranscriptRow(
+                transcript_id=row["conversationtranscriptid"],
+                name=row.get("name") or "",
+                bot_id=(row.get(TRANSCRIPT_BOT) or "").lower(),
+            )
+            for row in self._dataverse_rows(
+                f"conversationtranscripts?$select=conversationtranscriptid,name,"
+                f"{TRANSCRIPT_BOT}&$filter={condition}"
+            )
+        ]
+
+    def read_transcript(self, transcript_id: str) -> str:
+        base = self._config.dataverse_url
+        url = f"{base}/api/data/v9.2/conversationtranscripts({transcript_id})?$select=content"
+        return self._call(base, "GET", url).get("content") or ""
 
     def list_workflows(self) -> list[Workflow]:
         """Return the workflows that run at least one agent."""

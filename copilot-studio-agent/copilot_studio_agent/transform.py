@@ -5,7 +5,7 @@ import json
 import logging
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
@@ -14,6 +14,7 @@ from opentelemetry.proto.trace.v1 import trace_pb2
 
 from .microsoft import Span, WorkflowRun
 from .tokens import count_tokens
+from .transcripts import ToolCall
 
 log = logging.getLogger(__name__)
 
@@ -97,8 +98,12 @@ def _span_tokens(span: Span) -> tuple[int, int]:
     return 0, 0
 
 
-def estimate_tokens(spans: list[Span], main: Span) -> dict[str, tuple[int, int]]:
+def estimate_tokens(
+    spans: list[Span], main: Span, calls: Mapping[str, list[ToolCall]]
+) -> dict[str, tuple[int, int]]:
     """Estimated input and output tokens by span ID.
+
+    Calls are the tool calls without a span, by the ID of their agent span.
 
     The main span gets the tokens of the whole trace. Every other agent span gets
     its own tokens and those of the tools it called.
@@ -114,6 +119,11 @@ def estimate_tokens(spans: list[Span], main: Span) -> dict[str, tuple[int, int]]
         if span.name == OUTPUT_MESSAGES:
             continue
         tokens = _span_tokens(span)
+        for call in calls.get(span.span_id, ()):
+            tokens = (
+                tokens[0] + count_tokens(call.result),
+                tokens[1] + count_tokens(call.arguments),
+            )
         add(main.span_id, tokens)
         owner: Span | None = span
         seen: set[str] = set()
@@ -174,12 +184,15 @@ def _attributes(
 
 
 def build_request(
-    spans: list[Span], service_name: str, skip: Iterable[str] = ()
+    spans: list[Span],
+    service_name: str,
+    skip: Iterable[str] = (),
+    calls: Mapping[str, list[ToolCall]] | None = None,
 ) -> ExportTraceServiceRequest:
     """Convert one complete trace. Spans in skip give context but are not sent."""
     skip = set(skip)
     main = main_span(spans)
-    tokens = estimate_tokens(spans, main)
+    tokens = estimate_tokens(spans, main, calls or {})
     request, scope = _new_request(service_name)
     for span in spans:
         if span.span_id not in skip and span.name != OUTPUT_MESSAGES:
@@ -235,6 +248,7 @@ def build_run_request(
     service_name: str,
     traces: Iterable[tuple[str, list[Span], set[str]]],
     skip_first: bool = False,
+    calls: Mapping[str, list[ToolCall]] | None = None,
 ) -> ExportTraceServiceRequest:
     """Join the traces of one workflow run into one trace under a workflow span.
 
@@ -266,7 +280,7 @@ def build_run_request(
         _add_span(scope, first, {key: value for key, value in attributes.items() if value})
     for node, spans, sent in traces:
         main = main_span(spans)
-        tokens = estimate_tokens(spans, main)
+        tokens = estimate_tokens(spans, main, calls or {})
         for span in spans:
             if span.span_id in sent or span.name == OUTPUT_MESSAGES:
                 continue

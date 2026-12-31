@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from dataclasses import replace
 from datetime import timedelta
@@ -12,8 +13,11 @@ from copilot_studio_agent.collector import Collector
 from copilot_studio_agent.config import Target
 from copilot_studio_agent.exporter import ExportError
 from copilot_studio_agent.http import HttpError
-from copilot_studio_agent.microsoft import Workflow, WorkflowNode, WorkflowRun
+from copilot_studio_agent.microsoft import (
+    TranscriptRow, Workflow, WorkflowNode, WorkflowRun,
+)
 from copilot_studio_agent.state import State
+from copilot_studio_agent.tokens import count_tokens
 from copilot_studio_agent.transform import run_ids
 
 FLOW = "44444444-4444-4444-4444-444444444444"
@@ -330,3 +334,25 @@ def test_run_token_is_not_sent_to_another_host():
     with pytest.raises(HttpError, match="another host"):
         microsoft.list_runs(FLOW, START)
     assert len(session.calls) == 2
+
+
+def test_run_waits_only_for_the_transcript_of_the_existing_agent(tmp_path):
+    rig = Rig(tmp_path, ALL, [run()])
+    rig.config = make_config(collector={"workflows": True, "transcriptWaitSeconds": 3600})
+    rig.restart()
+    rows = []
+    rig.microsoft.list_transcripts = lambda since: rows
+    call = {"toolCallId": "s1", "filledParameters": None, "result": "found it"}
+    time = int((START + timedelta(seconds=12)).timestamp())
+    activity = {"timestamp": time, "name": "ToolCallTrace:Completed", "value": call}
+    rig.microsoft.read_transcript = lambda _: json.dumps({"activities": [activity]})
+    existing = next(spans[0] for found, spans in ALL if found.agent_name)
+    existing.attributes["microsoft.a365.agent.platform.id"] = f"{ENV}_{BOT}"
+    assert rig.cycle() and rig.exporter.sent == []
+    rows.append(TranscriptRow("t1", "c1_x", BOT))
+    rig.cycle()
+    ((spans, target),) = rig.exporter.sent
+    assert target == FLOW_TARGET and len(spans) == 4
+    tokens = {s.span_id.hex(): values(s).get("chat.prompt_tokens") for s in spans}
+    assert tokens["1" * 16] == str(count_tokens("q1") + count_tokens("found it"))
+    assert tokens["2" * 16] == str(count_tokens("q2"))

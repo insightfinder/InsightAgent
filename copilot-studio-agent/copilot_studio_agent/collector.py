@@ -16,6 +16,12 @@ from .exporter import ExportError
 from .http import HttpError
 from .microsoft import Agent, MicrosoftClient, Span, Workflow, WorkflowRun
 from .state import PendingTrace, State
+from .transcripts import (
+    Transcript,
+    all_covered,
+    missing_tool_calls,
+    parse_transcript,
+)
 from .transform import (
     build_request,
     build_run_request,
@@ -67,6 +73,7 @@ class Collector:
         self._workflows: dict[str, Workflow] | None = None
         self._finished_runs: dict[tuple[str, str], WorkflowRun] = {}
         self._no_access: set[str] = set()
+        self._transcripts: dict[str, Transcript | None] = {}
         if state.cursor() is None:
             state.set_cursor(config.collector.start_time or now())
 
@@ -183,11 +190,67 @@ class Collector:
             or quiet >= self._config.collector.root_wait_seconds
         )
 
+    def _waits_for_transcript(self, trace: PendingTrace, now: datetime) -> bool:
+        """Agents made inside a workflow have no transcript."""
+        summary = trace.summary
+        limit = self._config.collector.transcript_wait_seconds
+        return (
+            (now - summary.newest).total_seconds() < limit
+            and bool(summary.agent_name and summary.conversation_id)
+            and summary.channel != INLINE_AGENT_CHANNEL
+            and summary.environment_id == self._config.microsoft.environment_id
+            and not self._state.sent_spans(summary.trace_id)
+        )
+
+    def _read_transcripts(self, pending: list[PendingTrace]) -> None:
+        """Keep the transcripts of the pending traces. A failure is tried again later."""
+        if not self._config.collector.transcript_wait_seconds or not pending:
+            self._transcripts = {}
+            return
+        prefixes = tuple(
+            f"{trace.summary.conversation_id}_"
+            for trace in pending
+            if trace.summary.conversation_id
+        )
+        try:
+            rows = self._microsoft.list_transcripts(
+                min(trace.summary.started for trace in pending)
+            )
+            rows = [row for row in rows if row.name.startswith(prefixes)]
+            known = {row.transcript_id for row in rows}
+            for transcript_id in self._transcripts.keys() - known:
+                del self._transcripts[transcript_id]
+            for row in rows:
+                if row.transcript_id not in self._transcripts:
+                    content = self._microsoft.read_transcript(row.transcript_id)
+                    self._transcripts[row.transcript_id] = parse_transcript(row, content)
+        except (HttpError, ValueError) as error:
+            log.error("cannot read transcripts: %s", error)
+
+    def _transcripts_of(self, trace: PendingTrace) -> list[Transcript]:
+        """The transcripts of the conversation, also those of the agents it called."""
+        prefix = f"{trace.summary.conversation_id}_"
+        return [
+            transcript
+            for transcript in self._transcripts.values()
+            if transcript and transcript.name.startswith(prefix)
+        ]
+
+    def _has_transcripts(
+        self, trace: PendingTrace, now: datetime, spans: list[Span] | None = None
+    ) -> bool:
+        if not self._waits_for_transcript(trace, now):
+            return True
+        found = self._transcripts_of(trace)
+        return bool(found) and (spans is None or all_covered(spans, found))
+
     def send_traces(self) -> None:
         now = self._now()
         due: list[tuple[PendingTrace, Target]] = []
         waiting = 0
+        waiting_transcript = 0
         pending = self._state.pending()
+        self._read_transcripts(pending)
         held: set[str] = set()
         if self._config.collector.workflows:
             held = self._send_runs(pending, now)
@@ -209,6 +272,9 @@ class Collector:
             if target is None:
                 waiting += 1
                 continue
+            if not self._has_transcripts(trace, now):
+                waiting_transcript += 1
+                continue
             due.append((trace, target))
         if waiting:
             log.info("%d trace(s) wait for their agent to be ready", waiting)
@@ -221,12 +287,17 @@ class Collector:
             )
             for trace, target in batch:
                 trace_id = trace.summary.trace_id
+                if not self._has_transcripts(trace, now, spans.get(trace_id, [])):
+                    waiting_transcript += 1
+                    continue
                 try:
                     self._send(trace, target, spans.get(trace_id, []))
                 except ExportError as error:
                     log.error("cannot send trace %s, will retry: %s", trace_id, error)
                 except Exception:
                     log.exception("cannot convert trace %s, will retry", trace_id)
+        if waiting_transcript:
+            log.info("%d trace(s) wait for their transcript", waiting_transcript)
 
     def _runs(
         self, candidates: list[PendingTrace]
@@ -327,7 +398,10 @@ class Collector:
     ) -> bool:
         if run.ended is None:
             return False
-        if not all(self._is_complete(trace, now) for _, trace in found):
+        if not all(
+            self._is_complete(trace, now) and self._has_transcripts(trace, now)
+            for _, trace in found
+        ):
             return False
         arrived = {trace.summary.conversation_id for _, trace in found}
         if all(node.conversation_ids & arrived for node in run.nodes):
@@ -343,11 +417,18 @@ class Collector:
             min(trace.summary.started for _, trace in found),
         )
         traces = []
+        calls = {}
         for node, trace in found:
             trace_id = trace.summary.trace_id
             if not spans.get(trace_id):
                 log.warning("trace %s has no spans to read, trying again later", trace_id)
                 return
+            if not self._has_transcripts(trace, self._now(), spans[trace_id]):
+                log.info("workflow run %s waits for a transcript", run.run_id)
+                return
+            calls.update(
+                missing_tool_calls(spans[trace_id], self._transcripts_of(trace))
+            )
             sent = self._state.sent_spans(trace_id)
             traces.append((node, spans[trace_id], sent))
         run_trace_id, first_span_id = run_ids(run)
@@ -357,6 +438,7 @@ class Collector:
             self._workflows[run.workflow_id].agent.name,
             traces,
             skip_first=first_span_id in self._state.sent_spans(run_trace_id),
+            calls=calls,
         )
         count = span_count(request)
         if count and self._exporter is None:
@@ -385,7 +467,10 @@ class Collector:
         agent = self._agents.get(trace.summary.bot_id)
         name = (agent and agent.name) or trace.summary.agent_name
         request = build_request(
-            spans, service_name=name, skip=self._state.sent_spans(trace_id)
+            spans,
+            service_name=name,
+            skip=self._state.sent_spans(trace_id),
+            calls=missing_tool_calls(spans, self._transcripts_of(trace)),
         )
         count = span_count(request)
         if count and self._exporter is None:

@@ -68,7 +68,17 @@ Microsoft does not export token counts, so the collector counts the text in the 
 - Output: the answer and the arguments of those calls.
 - Every text is counted once.
 
-These are estimates and are lower than the real usage. The trace does not contain the system prompt, earlier turns of the chat, web search results, or the model's reasoning, and a model reads the same text again after each tool call. `o200k_base` is an OpenAI encoding, other vendors count differently. Do not use the counts for billing.
+A web search has no span in the trace. Its text is only in the chat transcript (Dataverse table `conversationtranscript`), which Microsoft writes about 30 minutes after the last message. Set `collector.transcriptWaitSeconds` to count it, 3600 is a good value:
+
+- A trace is held until the transcripts of all its agents are there. After the wait it is sent without them.
+- In a chat that goes on for longer than the wait, the first questions are sent without the search tokens.
+- Agents created inside a workflow have no transcript. They do not wait, and their searches are not counted.
+- Only the counts are sent, not the search results.
+- The Entra app needs Read on `conversationtranscript`.
+
+With `0`, the default, traces are sent at once and searches are not counted.
+
+These are estimates and are lower than the real usage. The system prompt, earlier turns of the chat and the model's reasoning are not counted, and a model reads the same text again after each tool call. `o200k_base` is an OpenAI encoding, other vendors count differently. Do not use the counts for billing.
 
 ## Workflows
 
