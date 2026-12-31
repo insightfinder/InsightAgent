@@ -1,0 +1,51 @@
+logLevel: info
+
+# true: print the agents and converted traces, send nothing, save nothing.
+dryRun: true
+
+microsoft:
+  tenantId: ""
+  clientId: ""
+  # Set the client secret in the environment variable COPILOT_CLIENT_SECRET.
+  environmentId: ""
+  dataverseUrl: https://yourorg.crm.dynamics.com
+  appInsightsAppId: ""
+
+insightfinder:
+  url: https://ai-stg.insightfinder.com
+  agentApiPath: /if/external-agent
+  username: ""
+  # Set the license key in the environment variable IF_LICENSE_KEY.
+
+  # Optional. Fixed trace targets by botid. An agent listed here is not sent to
+  # the agent API, and its traces go straight to this project.
+  # staticTargets:
+  #   00000000-0000-0000-0000-000000000000:
+  #     project: my-agent-<node UUID>-Workflow-Trace
+  #     system: my-agent-<node UUID>
+  staticTargets: {}
+
+traceServer:
+  endpoint: stg-traceserver-llm-labs.insightfinder.com:443
+  insecure: false
+  timeoutSeconds: 30
+  retries: 3
+
+collector:
+  pollIntervalSeconds: 60
+  # Read this much before the last check again, so that no span is missed.
+  overlapSeconds: 120
+  # Send a trace when it has had no new span for this long.
+  settleSeconds: 60
+  # Send a trace without its first span after waiting this long for it.
+  rootWaitSeconds: 900
+  # Drop a trace that could not be sent for this long.
+  maxHoldHours: 168
+  # Wait this long for the chat transcript, to count the tokens of web searches.
+  # Microsoft writes it about 30 minutes after the last message. 0: do not wait.
+  transcriptWaitSeconds: 0
+  # true: also find workflows and send each run as one trace. See README.md.
+  workflows: false
+  # Only used when there is no saved state. Empty: start from now.
+  startTime: ""
+  stateFile: /data/state.db

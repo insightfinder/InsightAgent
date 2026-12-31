@@ -1,0 +1,5 @@
+grpcio>=1.66,<2
+opentelemetry-proto>=1.27,<2
+PyYAML>=6,<7
+requests>=2.32,<3
+tiktoken>=0.12,<1
