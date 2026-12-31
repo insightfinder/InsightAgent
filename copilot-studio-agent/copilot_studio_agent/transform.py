@@ -13,6 +13,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
 from opentelemetry.proto.trace.v1 import trace_pb2
 
 from .microsoft import Span, WorkflowRun
+from .tokens import count_tokens
 
 log = logging.getLogger(__name__)
 
@@ -80,7 +81,69 @@ def main_span(spans: list[Span]) -> Span:
     raise ValueError("empty trace")
 
 
-def _attributes(span: Span, main: Span) -> dict[str, str]:
+def _span_tokens(span: Span) -> tuple[int, int]:
+    """Input and output tokens of the text in this span, as the agent's model sees it."""
+    source = span.attributes
+    if _is_agent(span):
+        return (
+            count_tokens(message_text(source.get("gen_ai.input.messages"), "user")),
+            count_tokens(message_text(source.get("gen_ai.output.messages"), "assistant")),
+        )
+    if source.get("gen_ai.operation.name") == EXECUTE_TOOL:
+        return (
+            count_tokens(_plain(source.get("gen_ai.tool.call.result"))),
+            count_tokens(_plain(source.get("gen_ai.tool.call.arguments"))),
+        )
+    return 0, 0
+
+
+def estimate_tokens(spans: list[Span], main: Span) -> dict[str, tuple[int, int]]:
+    """Estimated input and output tokens by span ID.
+
+    The main span gets the tokens of the whole trace. Every other agent span gets
+    its own tokens and those of the tools it called.
+    """
+    by_id = {span.span_id: span for span in spans}
+    totals: dict[str, tuple[int, int]] = {}
+
+    def add(span_id: str, tokens: tuple[int, int]) -> None:
+        known = totals.get(span_id, (0, 0))
+        totals[span_id] = (known[0] + tokens[0], known[1] + tokens[1])
+
+    for span in spans:
+        if span.name == OUTPUT_MESSAGES:
+            continue
+        tokens = _span_tokens(span)
+        add(main.span_id, tokens)
+        owner: Span | None = span
+        seen: set[str] = set()
+        while owner and not _is_agent(owner) and owner.span_id not in seen:
+            seen.add(owner.span_id)
+            owner = by_id.get(owner.parent_id)
+        if owner and _is_agent(owner) and owner is not main:
+            add(owner.span_id, tokens)
+    return totals
+
+
+def _token_attributes(
+    span: Span, main: Span, tokens: dict[str, tuple[int, int]]
+) -> dict[str, str]:
+    """TraceServer adds up the chat.* counts of all spans, so only the main span has them."""
+    if span.span_id not in tokens:
+        return {}
+    keys = (
+        ("chat.prompt_tokens", "chat.completion_tokens")
+        if span is main
+        else ("prompt_tokens", "response_tokens")
+    )
+    result = {key: str(count) for key, count in zip(keys, tokens[span.span_id])}
+    result["tokens.estimated"] = "true"
+    return result
+
+
+def _attributes(
+    span: Span, main: Span, tokens: dict[str, tuple[int, int]]
+) -> dict[str, str]:
     source = span.attributes
     result = {
         "x-session-id": _plain(main.attributes.get("gen_ai.conversation.id")),
@@ -105,6 +168,7 @@ def _attributes(span: Span, main: Span) -> dict[str, str]:
         result["chat.response"] = message_text(
             source.get("gen_ai.output.messages"), "assistant"
         )
+    result.update(_token_attributes(span, main, tokens))
     result["error"] = "true" if failed else ""
     return {key: value for key, value in result.items() if value}
 
@@ -115,10 +179,11 @@ def build_request(
     """Convert one complete trace. Spans in skip give context but are not sent."""
     skip = set(skip)
     main = main_span(spans)
+    tokens = estimate_tokens(spans, main)
     request, scope = _new_request(service_name)
     for span in spans:
         if span.span_id not in skip and span.name != OUTPUT_MESSAGES:
-            _add_span(scope, span, _attributes(span, main))
+            _add_span(scope, span, _attributes(span, main, tokens))
     return request
 
 
@@ -201,10 +266,11 @@ def build_run_request(
         _add_span(scope, first, {key: value for key, value in attributes.items() if value})
     for node, spans, sent in traces:
         main = main_span(spans)
+        tokens = estimate_tokens(spans, main)
         for span in spans:
             if span.span_id in sent or span.name == OUTPUT_MESSAGES:
                 continue
-            attributes = _attributes(span, main)
+            attributes = _attributes(span, main, tokens)
             attributes["x-session-id"] = run.run_id
             attributes["microsoft.trace_id"] = span.trace_id
             name = span.name

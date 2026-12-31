@@ -1,6 +1,8 @@
-from helpers import CHILD, ROOT, TOOL, TRACE, agent_span, multi_agent_trace, tool_span
+from helpers import CHILD, ROOT, START, TOOL, TRACE, agent_span, multi_agent_trace, tool_span
 
-from copilot_studio_agent.transform import build_request, message_text
+from copilot_studio_agent.microsoft import WorkflowRun
+from copilot_studio_agent.tokens import count_tokens
+from copilot_studio_agent.transform import build_request, build_run_request, message_text
 
 
 def attributes(request):
@@ -70,3 +72,46 @@ def test_message_text():
         {"role": "user", "parts": [{"type": "image"}, {"type": "text", "content": "你好"}]},
     ]
     assert message_text(mixed, "user") == "你好"
+
+
+def test_tokens_of_a_multi_agent_trace():
+    spans = multi_agent_trace()
+    values = attributes(build_request(spans, "helpdesk"))
+    count = count_tokens
+    prompt = count("My VPN drops") + count("check VPN") + count('{"is_error": false}')
+    answer = count("Restart it") + count("Done") + count('{"task": "check VPN"}')
+    assert values[ROOT]["chat.prompt_tokens"] == str(prompt)
+    assert values[ROOT]["chat.completion_tokens"] == str(answer)
+    assert values[CHILD]["prompt_tokens"] == str(count("check VPN"))
+    assert values[CHILD]["response_tokens"] == str(count("Done"))
+    assert values[ROOT]["tokens.estimated"] == values[CHILD]["tokens.estimated"] == "true"
+    assert not [k for k in values[TOOL] if "token" in k]
+    assert [s for s, v in values.items() if "chat.prompt_tokens" in v] == [ROOT]
+
+
+def test_tool_tokens_belong_to_the_agent_that_called_the_tool():
+    child = agent_span(CHILD, ROOT, "check VPN", "Done", "vpn-agent", "session-2", 8)
+    tool = tool_span()
+    tool.parent_id = CHILD
+    values = attributes(build_request([agent_span(), child, tool], "helpdesk"))
+    expected = count_tokens("check VPN") + count_tokens('{"is_error": false}')
+    assert values[CHILD]["prompt_tokens"] == str(expected)
+
+
+def test_count_tokens():
+    assert count_tokens("") == 0
+    assert count_tokens("How do I reset my Windows password?") == 8
+    assert count_tokens("你好") > 0
+    assert count_tokens("<|endoftext|>") > 1
+
+
+def test_each_agent_in_a_workflow_run_has_its_own_tokens():
+    run = WorkflowRun("flow", "run", "Succeeded", START, START, ())
+    other = agent_span(CHILD, question="check mail", answer="Done", trace="b" * 32)
+    traces = [("first", multi_agent_trace()[:1], set()), ("second", [other], set())]
+    values = attributes(build_run_request(run, "daily", traces))
+    counted = {k: v["chat.prompt_tokens"] for k, v in values.items() if "chat.prompt_tokens" in v}
+    assert counted == {
+        ROOT: str(count_tokens("My VPN drops")),
+        CHILD: str(count_tokens("check mail")),
+    }

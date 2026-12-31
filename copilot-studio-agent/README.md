@@ -51,11 +51,24 @@ One trace per question, with the original trace ID, span IDs and times.
 | `agent.display_name` | `gen_ai.agent.name` |
 | `tool.name`, `tool.args`, `tool.result`, `tool.is_error` | Tool call spans |
 | `gen_ai.request.model` | Same name |
+| `chat.prompt_tokens`, `chat.completion_tokens` | Estimated tokens of the whole trace, on the main span only |
+| `prompt_tokens`, `response_tokens` | Estimated tokens of one called agent, on its own span, already part of the main span's count |
+| `tokens.estimated` | `true` on every span with a token count |
 | `error` | `true` when the span failed |
 
 - User names, emails and IP address attributes are not sent. Questions, answers and tool results are sent as they are.
 - When one agent calls another, the whole trace goes to the agent that got the user's question.
 - Greetings are skipped. Agents created inside a workflow are skipped unless `collector.workflows` is on.
+
+## Token counts
+
+Microsoft does not export token counts, so the collector counts the text in the trace with `tiktoken` (`o200k_base`). Nothing is sent to another service for this.
+
+- Input: the question and the results of the tools and agents that were called.
+- Output: the answer and the arguments of those calls.
+- Every text is counted once.
+
+These are estimates and are lower than the real usage. The trace does not contain the system prompt, earlier turns of the chat, web search results, or the model's reasoning, and a model reads the same text again after each tool call. `o200k_base` is an OpenAI encoding, other vendors count differently. Do not use the counts for billing.
 
 ## Workflows
 
